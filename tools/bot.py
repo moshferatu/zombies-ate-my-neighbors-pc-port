@@ -71,6 +71,7 @@ Writes `out\levelNN.zmv` after each level finished (and `out\partial.zmv`
 when it gives up), and says on stdout what happened.
 """
 import argparse
+import collections
 import heapq
 import os
 import random
@@ -142,6 +143,24 @@ FACE_WAY = {UP: 1, UP | RIGHT: 2, RIGHT: 3, DOWN | RIGHT: 4, DOWN: 5,
             DOWN | LEFT: 6, LEFT: 7, UP | LEFT: 8}
 NUDGE = 16  # pixels across its way a player steps to put a rocket on a hedge
 ATTR_WATER_MASK, ATTR_WATER = 0x8B39, 0x0101
+# A trampoline is a tile with bits 0 and 3 in a solid frame (`$0009` in
+# `$0203`s, the walk's reaction `$0200`, `$80:E74F`); the `$80xx` tiles with
+# bit 3 are doors a skeleton key opens, and `$010B` is the water's edge.
+# Walked into, the player bounces onto its middle (`tile_search`, `$80:DFAC`),
+# and the way held when the wait on it is over is jumped (`$80:E035`): to the
+# point 64 pixels off that way if that tile is another trampoline, else to
+# the one 104 off (`$80:E27D`), and not at all where that is solid ground
+# that is not water (`$80:E11B`). A jump goes one way only, so the floods
+# have a direction: to the goal for the way there, from the player for what
+# can be reached.
+ATTR_TRAMPOLINE_MASK, ATTR_TRAMPOLINE = 0x8109, 0x0009
+WALK_REACTION_BITS, TRAMPOLINE_FRAME = 0xCB38, 0x0200
+ATTR_BIT3, ATTR_WATER_BIT = 0x0008, 0x0100
+JUMP_NEAR, JUMP_FAR = 64, 104
+JUMP_COST = 15     # the seventy frames from the push to the landing, as steps
+JUMP_PUSH = 60     # frames walking to the spot or pushed in with no bounce: let be
+JUMP_FLIGHT = 240  # frames from the first bounce to the landing at the most
+Jump = collections.namedtuple('Jump', 'cell push way at mid land')
 W_SKELETON_KEYS = 0x1D1E  # item slot 9, what `$80:E943` reads
 # The level as 8x8-tile blocks (`$80:ACF6`, `$80:AD0B`): a word a block, in
 # the bank at `$A8`, each block row at the offset `$7E:4228` gives; block n
@@ -199,6 +218,7 @@ DODGE_RANGE = 40
 HARD_CLOSE = 24  # a `TOUCH` this near is walked away from, on a line or not
 THREAD_PAGES = 0x0082DE  # bank $80: each thread's direct page, by slot
 ACTOR_THREAD = 0x0C      # a display record's thread slot, doubled
+ACTOR_Z = 0x04           # ...and how high it is off the ground
 DP_STATE = 0x70          # the player's state, on the player's page
 STATE_STUCK = 0x0C       # held fast: `$80:D465`
 W_WEAPONS_A, W_ITEMS_A = 0x1CCC, 0x1D0C
@@ -336,6 +356,55 @@ class Level:
                       if r + 1 < self.rows and c + 2 < self.cols else SOLID
                       for c in range(self.cols)] for r in range(self.rows)]
         self.open = [[k <= WATER for k in row] for row in self.kind]
+        self.set_jumps(self.trampolines())
+
+    def trampolines(self):
+        """Every jump off a trampoline that lands somewhere open: from the
+        open cell nearest it on each side, pushed in square on. A landing on
+        another trampoline is not followed."""
+        out = []
+        for r in range(self.rows):
+            for c in range(self.cols):
+                a = self.attr(c * 8, r * 8)
+                if a is None or a & ATTR_TRAMPOLINE_MASK != ATTR_TRAMPOLINE:
+                    continue
+                if not any((self.attr((c + dc) * 8, (r + dr) * 8) or 0) & WALK_REACTION_BITS
+                           == TRAMPOLINE_FRAME for dc in range(-3, 4) for dr in range(-3, 4)):
+                    continue
+                mx, my = c * 8 + 4, r * 8 + 4
+                lands = []
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        if not dx and not dy:
+                            continue
+                        t = self.attr(mx + JUMP_NEAR * dx, my + JUMP_NEAR * dy)
+                        if t is not None and t & ATTR_BIT3:
+                            continue
+                        t = self.attr(mx + JUMP_FAR * dx, my + JUMP_FAR * dy)
+                        if t is None or (t & ATTR_SOLID and not t & ATTR_WATER_BIT):
+                            continue
+                        land = self.nearest_open(*self.cell(mx + JUMP_FAR * dx, my + JUMP_FAR * dy), reach=1)
+                        if land:
+                            lands.append((pad_toward(dx, dy), land))
+                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                    for k in range(1, 8):
+                        at = (mx - dx * 8 * k, my - dy * 8 * k)
+                        cell = self.cell(*at)
+                        if self.is_open(*cell):
+                            break
+                    else:
+                        continue
+                    for way, land in lands:
+                        if land != cell:
+                            out.append(Jump(cell, pad_toward(dx, dy), way, at, (mx, my), land))
+        return out
+
+    def set_jumps(self, jumps):
+        self.jumps = jumps
+        self.jumps_from, self.jumps_to = {}, {}
+        for j in jumps:
+            self.jumps_from.setdefault(j.cell, []).append(j)
+            self.jumps_to.setdefault(j.land, []).append(j)
 
     def doors_open(self, host, zp, tile):
         """What a door leaves is not the door's tiles alone: it is drawn on a
@@ -468,10 +537,11 @@ class Level:
         k = self.kind[r][c]
         return k <= BREAKS or (doors and k == DOOR) or (self.blast_ok and k == BLAST)
 
-    def flood(self, goal, doors=False):
+    def flood(self, goal, doors=False, forward=False):
         """Cost to `goal` from every cell that reaches it, eight ways and no
         corner cutting, at what `COST` says each cell is worth; door cells
-        only when `doors` lets the flood cross them."""
+        only when `doors` lets the flood cross them. `forward`: the cost from
+        `goal` instead, which only the jumps make different."""
         dist = {goal: 0}
         heap = [(0, goal)]
         while heap:
@@ -492,6 +562,11 @@ class Level:
                     if d < dist.get(n, 1 << 30):
                         dist[n] = d
                         heapq.heappush(heap, (d, n))
+            for j in (self.jumps_from if forward else self.jumps_to).get((c, r), ()):
+                n = j.land if forward else j.cell
+                if d0 + JUMP_COST < dist.get(n, 1 << 30):
+                    dist[n] = d0 + JUMP_COST
+                    heapq.heappush(heap, (dist[n], n))
         return dist
 
 
@@ -538,6 +613,8 @@ class Bot:
         self.blast_cell = None  # ...and the hedge's cell
         self.blast_shots = {}  # shots at each hedge cell
         self.no_blast = set()  # hedge cells shot at to no effect
+        self.jumping = None  # (the jump, since, 'walk', 'push' or 'fly')
+        self.no_jump = set()  # (cell, push) that brought no bounce
         self.engaged = None  # (thread slot, since): what is being fought
         self.want = None  # the weapon for it
         self.kinds_seen = set()
@@ -580,6 +657,14 @@ class Bot:
                 continue
             x, y = ram.w(W_VICTIM_X + 4 * i), ram.w(W_VICTIM_X + 4 * i + 2)
             out.append((i, x, y))
+        if not out and bcd(ram.w(W_LEFT)):
+            # Every one in the table done and some still left: one begun
+            # outside it, as the big figure's death on level 8 begins one
+            # (`$83:9776`). It is a record with a neighbour's handler.
+            for _, x, y, rec in self.actors(ram):
+                handler, slot = self.kind(ram, rec)
+                if handler in NEIGHBOURS:
+                    out.append((100 + slot, x, y))
         return out
 
     def kind(self, ram, rec):
@@ -785,7 +870,8 @@ class Bot:
         here = lv.nearest_open(*Level.cell(*pos), reach=2) or Level.cell(*pos)
         # Two floods from where the player is: without doors and with them.
         if self.reach is None or self.reach[0] != (here, lv.key):
-            self.reach = ((here, lv.key), lv.flood(here), lv.flood(here, doors=True))
+            self.reach = ((here, lv.key), lv.flood(here, forward=True),
+                          lv.flood(here, doors=True, forward=True))
         plain, through = self.reach[1], self.reach[2]
         if not left:
             # Everyone saved and no exit in sight: the exit does not come
@@ -856,6 +942,52 @@ class Bot:
             return 'key %d through a door' % b[1], (b[2], b[3]), True
         return None, None, False
 
+    def jump_on(self, ram, pos):
+        """The next step of a jump off a trampoline: to the spot it is walked
+        into from, pushed in until the player is in the air, and then the way
+        to go held until they are down away from it. None when it is over,
+        or given up and the way is planned without it."""
+        j, since, phase = self.jumping
+        rec = ram.w(W_PLAYER_A_RECORD)
+        z = ram.w(rec + ACTOR_Z)
+        now = self.h.frame
+        if phase == 'walk':
+            # Touching the frame on the way to the spot bounces as well, and
+            # the way held then is the way jumped.
+            if z:
+                phase = 'push'
+            elif abs(pos[0] - j.at[0]) + abs(pos[1] - j.at[1]) > 3 and now - since < JUMP_PUSH:
+                return pad_toward(j.at[0] - pos[0], j.at[1] - pos[1])
+            phase, since = 'push', now
+        if phase == 'push':
+            if not z:
+                if now - since < JUMP_PUSH:
+                    self.jumping = (j, since, phase)
+                    return j.push
+                return self.jump_failed('no bounce')
+            phase, since = 'fly', now
+        self.jumping = (j, since, phase)
+        if not z and abs(pos[0] - j.mid[0]) + abs(pos[1] - j.mid[1]) > 32:
+            self.log('frame %d: down at %s' % (now, pos))
+            self.jumping = None
+            return None
+        if now - since >= JUMP_FLIGHT:
+            return self.jump_failed('no jump')
+        # Held from the first bounce: the way is read when the wait is over.
+        return j.way
+
+    def jump_failed(self, why):
+        j = self.jumping[0]
+        self.log('frame %d: %s off the trampoline at %s from %s; planned without it'
+                 % (self.h.frame, why, j.mid, j.cell))
+        self.no_jump.add((j.cell, j.push))
+        self.jumping = None
+        self.level = None
+        self.plan = None
+        self.reach = None
+        self.chosen = None
+        return None
+
     def choose(self, ram, pos):
         self.blast = None
         if self.level is None:
@@ -864,7 +996,10 @@ class Bot:
             for c, r in self.no_blast:
                 if self.level.kind[r][c] == BLAST:
                     self.level.kind[r][c] = SOLID
-            self.level.key = hash((self.level.key, frozenset(self.no_blast)))
+            self.level.set_jumps([j for j in self.level.jumps
+                                  if (j.cell, j.push) not in self.no_jump])
+            self.level.key = hash((self.level.key, frozenset(self.no_blast),
+                                   frozenset(self.no_jump)))
         lv = self.level
         # Choosing floods the level twice, so it is done again only when
         # something it depends on changed, or a second has gone by.
@@ -878,6 +1013,11 @@ class Bot:
         what, at, doors = self.chosen[2]
         self.goal_item = self.chosen[3]
         self.last_goal = None
+        if self.jumping:
+            self.last_goal = self.goal_item
+            pad = self.jump_on(ram, pos)
+            if pad is not None:
+                return pad, what
         if at is None:
             return 0, what
         g = lv.nearest_open(*Level.cell(*at))
@@ -896,6 +1036,16 @@ class Bot:
             if near is None or near not in dist:
                 return pad_toward(at[0] - pos[0], at[1] - pos[1]), what
             return pad_toward(near[0] - here[0], near[1] - here[1]), what
+        # A jump off a trampoline from here is the way.
+        for j in lv.jumps_from.get(here, ()):
+            if j.land in dist and dist[j.land] + JUMP_COST <= dist[here]:
+                self.log('frame %d at %s: onto the trampoline at %s, to jump to %s'
+                         % (self.h.frame, pos, j.mid, j.land))
+                self.jumping = (j, self.h.frame, 'walk')
+                pad = self.jump_on(ram, pos)
+                if pad is not None:
+                    return pad, what
+                break
         # Walk downhill, looking a few cells ahead along the descent.
         c = here
         first = None
@@ -1095,6 +1245,7 @@ def play_level(host, rng, log, max_frames):
             bot.reach = None
             bot.chosen = None
             bot.aimed = {}
+            bot.jumping = None
             stall_since = host.frame
             best_progress = None
             last_what = None
@@ -1124,6 +1275,9 @@ def play_level(host, rng, log, max_frames):
         pad, what = bot.choose(ram, pos)
         last_goal = bot.last_goal
         aim = bot.combat(ram, pos)
+        if bot.jumping:
+            # Off a trampoline: nothing is fired, and the way is held.
+            aim, bot.shoot, bot.urgent = None, False, False
         if aim is not None and (bot.urgent or rng.random() < aggression):
             pad = aim
         if what != last_what:
@@ -1154,7 +1308,8 @@ def play_level(host, rng, log, max_frames):
             slide_left = 0 if slid > 2 and not moved else slide_left - 1
             if slide_left:
                 pad = (pad & ~0xF0) | slide
-        elif pad & 0xF0 and not moved and (pad & 0xF0) == last_dir and not bot.blast:
+        elif pad & 0xF0 and not moved and (pad & 0xF0) == last_dir and not bot.blast \
+                and not bot.jumping:
             pushed += 1
         else:
             pushed = 0
