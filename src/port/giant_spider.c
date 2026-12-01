@@ -1,4 +1,10 @@
 // The giant spider of levels 36 and 48 -- see port/giant_spider.h.
+//
+// What is written here is what the spider does, and beside it what the ROM
+// spends doing it, in order: `spent` names each run of the listing as it is
+// gone through, and `took` a branch taken. A stop answers for the flags,
+// and for the registers the routine it calls reads, which `stop_reads`
+// lists.
 
 #include "port/giant_spider.h"
 
@@ -122,7 +128,7 @@ typedef struct {
 #define T_RISE 0xaefbu
 #define T_PUFFS_AT 0xb0acu
 
-// --- The machine, as these blocks use it ------------------------------------
+// --- Memory -------------------------------------------------------------------
 
 static uint16_t field(const GiantSpider* s, uint16_t at) {
   return wram_r16(s->w, (uint16_t)(s->c->d + at));
@@ -146,97 +152,81 @@ static void set_data(GiantSpider* s, uint16_t at, uint16_t v) {
   wram_w16(s->w, at, v);
 }
 
-static uint16_t w7e(const GiantSpider* s, uint16_t at) { return wram_r16(s->w, at); }
-static void set_w7e(GiantSpider* s, uint16_t at, uint16_t v) { wram_w16(s->w, at, v); }
+static void set_record(GiantSpider* s, uint16_t record, uint16_t at,
+                       uint16_t v) {
+  set_data(s, (uint16_t)(record + at), v);
+}
 
-static void ran(GiantSpider* s, int run) { hw_run(&s->k->trace, run); }
-static void taken(GiantSpider* s) { hw_run(&s->k->trace, GIANT_SPIDER_RUN_TAKEN); }
+static uint16_t record_word(const GiantSpider* s, uint16_t record,
+                            uint16_t at) {
+  return data(s, (uint16_t)(record + at));
+}
 
-static bool zero(const GiantSpider* s) { return flag(s->c, PORT_P_Z); }
+static uint16_t mosaic(const GiantSpider* s) { return wram_r16(s->w, W7E_MOSAIC); }
+static void set_mosaic(GiantSpider* s, uint16_t v) { wram_w16(s->w, W7E_MOSAIC, v); }
+
+static bool negative(uint16_t v) { return (v & 0x8000u) != 0; }
+
+// --- What the ROM spends, and the flags it leaves -------------------------------
+//
+// The carry and overflow are kept as the ROM leaves them: a sleep saves them
+// on the thread's stack, and a draw adds the carry in. N and Z are set at
+// each stop, as the last instruction before it leaves them.
+
+static void spent(GiantSpider* s, int run) { hw_run(&s->k->trace, run); }
+
+static bool took(GiantSpider* s, bool taken) {
+  if (taken) hw_run(&s->k->trace, GIANT_SPIDER_RUN_TAKEN);
+  return taken;
+}
+
 static bool carry(const GiantSpider* s) { return flag(s->c, PORT_P_C); }
-static bool minus(const GiantSpider* s) { return flag(s->c, PORT_P_N); }
 
-static void lda(GiantSpider* s, uint16_t v) {
-  s->c->a = v;
-  set_nz16(s->c, v);
+// `CMP`: the carry is whether `a` is at least `b`.
+static bool at_least(GiantSpider* s, uint16_t a, uint16_t b) {
+  set_c(s->c, a >= b);
+  return a >= b;
 }
 
-static void ldx(GiantSpider* s, uint16_t v) {
-  s->c->x = v;
-  set_nz16(s->c, v);
-}
-
-static void ldy(GiantSpider* s, uint16_t v) {
-  s->c->y = v;
-  set_nz16(s->c, v);
-}
-
-static void and_(GiantSpider* s, uint16_t v) { lda(s, s->c->a & v); }
-static void ora(GiantSpider* s, uint16_t v) { lda(s, s->c->a | v); }
-static void eor(GiantSpider* s, uint16_t v) { lda(s, s->c->a ^ v); }
-static void inc_a(GiantSpider* s) { lda(s, (uint16_t)(s->c->a + 1)); }
-static void dec_a(GiantSpider* s) { lda(s, (uint16_t)(s->c->a - 1)); }
-static void asl_a(GiantSpider* s) { s->c->a = asl16(s->c, s->c->a); }
-
-static void lsr_a(GiantSpider* s) {
-  set_c(s->c, (s->c->a & 1) != 0);
-  lda(s, s->c->a >> 1);
-}
-
-// `ADC` and `SBC` with the carry as it stands, and the `CLC`/`SEC` forms.
-// Each says what overflow is.
-static void adc(GiantSpider* s, uint16_t v) {
-  s->c->a = adc16(s->c, s->c->a, v);
+// `ADC` with the carry as it stands; `CLC : ADC`; `SEC : SBC`.
+static uint16_t adc(GiantSpider* s, uint16_t a, uint16_t b) {
   s->k->v_unknown = false;
+  return adc16(s->c, a, b);
 }
 
-static void sbc(GiantSpider* s, uint16_t v) {
-  s->c->a = sbc16(s->c, s->c->a, v);
-  s->k->v_unknown = false;
-}
-
-static void add(GiantSpider* s, uint16_t v) {
+static uint16_t plus(GiantSpider* s, uint16_t a, uint16_t b) {
   set_c(s->c, false);
-  adc(s, v);
+  return adc(s, a, b);
 }
 
-static void sub(GiantSpider* s, uint16_t v) {
+static uint16_t less(GiantSpider* s, uint16_t a, uint16_t b) {
   set_c(s->c, true);
-  sbc(s, v);
-}
-
-static void cmp(GiantSpider* s, uint16_t v) { cmp16(s->c, s->c->a, v); }
-static void cpx(GiantSpider* s, uint16_t v) { cmp16(s->c, s->c->x, v); }
-static void cpy(GiantSpider* s, uint16_t v) { cmp16(s->c, s->c->y, v); }
-
-// `BIT #`: only Z.
-static void bit_imm(GiantSpider* s, uint16_t v) {
-  s->c->p = (uint8_t)((s->c->a & v) == 0 ? s->c->p | PORT_P_Z
-                                         : s->c->p & ~PORT_P_Z);
-}
-
-// `BIT` of a word on the page: N, V and Z.
-static void bit_field(GiantSpider* s, uint16_t at) {
-  bit16(s->c, field(s, at));
   s->k->v_unknown = false;
+  return sbc16(s->c, a, b);
 }
 
-// `DEC` and `INC` of a word on the page.
-static uint16_t dec_field(GiantSpider* s, uint16_t at) {
-  const uint16_t v = (uint16_t)(field(s, at) - 1);
-  set_field(s, at, v);
-  set_nz16(s->c, v);
-  return v;
+// `ASL` and `LSR`, and the carry each leaves.
+static uint16_t twice(GiantSpider* s, uint16_t v) {
+  set_c(s->c, negative(v));
+  return (uint16_t)(v << 1);
 }
 
-static uint16_t inc_field(GiantSpider* s, uint16_t at) {
-  const uint16_t v = (uint16_t)(field(s, at) + 1);
-  set_field(s, at, v);
-  set_nz16(s->c, v);
-  return v;
+static uint16_t half(GiantSpider* s, uint16_t v) {
+  set_c(s->c, (v & 1u) != 0);
+  return (uint16_t)(v >> 1);
 }
 
-// A `JSR` at `at`, going to `to`.
+// `ASL : ASL`, a word of four bytes apiece.
+static uint16_t fours(GiantSpider* s, uint16_t v) { return twice(s, twice(s, v)); }
+
+// `LSR : LSR : LSR`: pixels to tiles.
+static uint16_t tiles(GiantSpider* s, uint16_t v) {
+  return half(s, half(s, half(s, v)));
+}
+
+// --- Calls, returns and stops -----------------------------------------------------
+
+// A `JSR` at `at`, going to `to`: its return is left on the stack.
 static uint32_t jsr(GiantSpider* s, uint16_t at, uint16_t to) {
   push16(s->w, s->c, (uint16_t)(at + 2));
   return AT(to);
@@ -247,7 +237,11 @@ static uint32_t rts(GiantSpider* s) {
   return AT((uint16_t)(pull16(s->w, s->c) + 1));
 }
 
-static uint32_t stop(uint32_t at) { return STOP | at; }
+// ...where the thread goes on at `at`. Any other return is one this file
+// does not know, and the stretch is turned down.
+static void back_to(GiantSpider* s, uint16_t at) {
+  if (rts(s) != AT(at)) s->k->lost = true;
+}
 
 // A `JSL` at `at` made here, and its `RTL`.
 static void jsl(GiantSpider* s, uint16_t at) {
@@ -260,1928 +254,1942 @@ static void rtl(GiantSpider* s) {
   pull8(s->w, s->c);
 }
 
-// `JSL rng_next` at `at`.
-static void draw(GiantSpider* s, uint16_t at) {
+// A stop at `at`, a `JSL` to a routine the harness makes. Which registers
+// that routine reads is `stop_reads`'s, below; N and Z are `nz`'s, as the
+// last instruction before the call leaves them.
+static uint32_t stop_nz(GiantSpider* s, uint16_t at, uint16_t nz) {
+  set_nz16(s->c, nz);
+  return STOP | AT(at);
+}
+
+// ...with A, which it loaded last.
+static uint32_t stop_a(GiantSpider* s, uint16_t at, uint16_t a) {
+  s->c->a = a;
+  return stop_nz(s, at, a);
+}
+
+// ...with A and Y, Y last: `LDA #pc : LDY #bank` and the like.
+static uint32_t stop_ay(GiantSpider* s, uint16_t at, uint16_t a, uint16_t y) {
+  s->c->a = a;
+  s->c->y = y;
+  return stop_nz(s, at, y);
+}
+
+// ...with X and Y, Y last: a point.
+static uint32_t stop_xy(GiantSpider* s, uint16_t at, uint16_t x, uint16_t y) {
+  s->c->x = x;
+  s->c->y = y;
+  return stop_nz(s, at, y);
+}
+
+static uint32_t stop_axy(GiantSpider* s, uint16_t at, uint16_t a, uint16_t x,
+                         uint16_t y) {
+  s->c->a = a;
+  return stop_xy(s, at, x, y);
+}
+
+// `JSL rng_next` at `at`, which adds the carry in.
+static uint16_t draw(GiantSpider* s, uint16_t at) {
   RngResult r;
   jsl(s, at);
   rng_next(s->w, carry(s), &r);
   rtl(s);
-  ran(s, r.v ? GIANT_SPIDER_RUN_RNG_TWICE : GIANT_SPIDER_RUN_RNG_ONCE);
-  s->c->a = r.a;
-  set_nz16(s->c, r.a);
-  s->c->p = (uint8_t)(r.n ? s->c->p | PORT_P_N : s->c->p & ~PORT_P_N);
-  s->c->p = (uint8_t)(r.z ? s->c->p | PORT_P_Z : s->c->p & ~PORT_P_Z);
+  spent(s, r.v ? GIANT_SPIDER_RUN_RNG_TWICE : GIANT_SPIDER_RUN_RNG_ONCE);
   set_c(s->c, r.c);
   set_v(s->c, r.v);
   s->k->v_unknown = false;
+  return r.a;
 }
 
-// `$83:A97C`, by the `JSR` at `$83:A917`: would its probe stand at X and Y?
+// `$83:A97C`, by the `JSR` at `$83:A917`: would a probe stand at a point?
 // The Snakeoid's `$82:A214`, which pushes its page and the point less 17,
-// and pulls both.
-static void wide(GiantSpider* s) {
+// and pulls both. Carry set: no.
+static bool wide(GiantSpider* s, uint16_t x, uint16_t y) {
   PortCpu* c = s->c;
   TerrainRegs r;
   TerrainWideWork work = {{0}};
   push16(s->w, c, c->d);
-  push16(s->w, c, (uint16_t)(c->x - 0x0011u));
+  push16(s->w, c, (uint16_t)(x - 0x0011u));
   pull16(s->w, c);
-  terrain_blocked_wide_low_counted(s->w, c->x, c->y, &r, &work);
+  terrain_blocked_wide_low_counted(s->w, x, y, &r, &work);
   pull16(s->w, c);
   for (int i = 0; i < WIDE_BLOCK_COUNT; i++)
     hw_run_n(&s->k->trace, GIANT_SPIDER_RUN_WIDE + i, work.blocks[i]);
-  c->a = r.a;
-  c->x = r.x;
-  c->y = r.y;
-  set_nz16(c, c->d);  // `PLD`
   set_c(c, r.blocked);
   s->k->v_unknown = true;
-}
-
-// `LDA #pc : LDY #bank`, as each call that names a routine has it.
-static void names(GiantSpider* s, uint16_t pc, uint16_t bank) {
-  lda(s, pc);
-  ldy(s, bank);
+  return r.blocked;
 }
 
 // `LDA table,X : CLC : ADC $3C : STA $00`, and the same down: a place about
-// it, at offsets four bytes apart.
-static void place_about(GiantSpider* s, uint16_t table, uint16_t x) {
-  lda(s, data(s, (uint16_t)(table + x)));
-  add(s, field(s, DP_X));
-  set_field(s, DP_AT_X, s->c->a);
-  lda(s, data(s, (uint16_t)(table + 2 + x)));
-  add(s, field(s, DP_Y));
-  set_field(s, DP_AT_Y, s->c->a);
+// it, at offsets four bytes apart, where a thread is begun.
+static void place_about(GiantSpider* s, uint16_t table, uint16_t at) {
+  set_field(s, DP_AT_X,
+            plus(s, data(s, (uint16_t)(table + at)), field(s, DP_X)));
+  set_field(s, DP_AT_Y,
+            plus(s, data(s, (uint16_t)(table + 2 + at)), field(s, DP_Y)));
 }
 
-// `LDA $40 : SEC : SBC #by : STA $40 : BPL`, the loops' count.
+// `LDA $40 : SEC : SBC #by : STA $40 : BPL`, a loop's count.
 static bool count_down(GiantSpider* s, uint16_t by) {
-  lda(s, field(s, DP_COUNT));
-  sub(s, by);
-  set_field(s, DP_COUNT, s->c->a);
-  return !minus(s);
+  const uint16_t left = less(s, field(s, DP_COUNT), by);
+  set_field(s, DP_COUNT, left);
+  return !negative(left);
 }
 
-// --- The thread --------------------------------------------------------------
+// `DEC` of a word on the page.
+static uint16_t dec_field(GiantSpider* s, uint16_t at) {
+  const uint16_t v = (uint16_t)(field(s, at) - 1);
+  set_field(s, at, v);
+  return v;
+}
+
+// --- It rises ---------------------------------------------------------------------
+
+// `$83:AD36`: its weight on the level's load, and `$83:ACA5`.
+static uint32_t woken(GiantSpider* s) {
+  PORT_COVER(giant_spider_wakes);
+  set_c(s->c, false);
+  set_data(s, W_LOAD, adc(s, data(s, W_LOAD), 0x0028));
+  spent(s, GIANT_SPIDER_RUN_AD36);
+  return jsr(s, 0xad40, 0xaca5);
+}
+
+// `$83:ACA5`: its colours, both rows, and its tiles sent a tick at a time.
+static uint32_t colours(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ACA5);
+  return stop_ay(s, 0xacab, 0xfafc, GIANT_SPIDER_BANK);
+}
+
+static uint32_t coloured(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ACAF);
+  return stop_ay(s, 0xacb5, 0xfafc, GIANT_SPIDER_BANK);
+}
+
+static uint32_t sprite_coloured(GiantSpider* s) {
+  set_data(s, W_ONE_SRC, 0xa800);
+  set_data(s, W_ONE_BANK, 0x0092);
+  set_data(s, W_ONE_BYTES, 0x2800);
+  set_data(s, W_ONE_VRAM, 0x5000);
+  spent(s, GIANT_SPIDER_RUN_ACB9);
+  return stop_ay(s, 0xacd7, 0x8259, 0x0082);
+}
+
+static uint32_t tiles_wait(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ACDB);
+  return stop_a(s, 0xacde, 1);
+}
+
+// ...and they are through: where it is drawn, and all it keeps cleared.
+static uint32_t tiles_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ACE2);
+  if (took(s, data(s, W_ONE_BYTES) != 0)) {
+    PORT_COVER(giant_spider_tiles_wait);
+    return tiles_wait(s);
+  }
+  PORT_COVER(giant_spider_tiles_sent);
+  set_data(s, W_PLANE_AT_X, 0x003c);
+  set_data(s, W_PLANE_AT_Y, 0x005a);
+  set_field(s, DP_X, field(s, DP_AT_X));
+  set_field(s, DP_Y, field(s, DP_AT_Y));
+  set_field(s, DP_COUNT, 0);
+  set_field(s, DP_FACING, 0);
+  set_field(s, DP_BROKEN, 0);
+  set_field(s, DP_HIT, 0);
+  set_field(s, DP_FLASH, 0);
+  set_field(s, DP_PICTURE_LEFT, 0);
+  set_field(s, DP_PLAYS, 0);
+  set_field(s, DP_SCRIPT, 0);
+  set_field(s, DP_PICTURE_TICKS, 0x0002);
+  set_field(s, DP_LIVES, 0x0008);
+  set_nz16(s->c, 0x0008);
+  spent(s, GIANT_SPIDER_RUN_ACE7);
+  return rts(s);
+}
+
+// `$83:AD98`: a record of its own at the point, blinking until a player is
+// near.
+static uint32_t record_ask(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD43);
+  jsr(s, 0xad43, 0xad98);
+  spent(s, GIANT_SPIDER_RUN_AD98);
+  jsr(s, 0xad98, 0xaeff);
+  return STOP | AT(0xaeff);  // N and Z as they came
+}
+
+static uint32_t record_made(GiantSpider* s) {
+  PORT_COVER(giant_spider_record_made);
+  const uint16_t r = s->c->a;
+  set_field(s, DP_RECORD, r);
+  set_record(s, r, REC_X, field(s, DP_AT_X));
+  set_record(s, r, REC_X_FRACTION, 0);
+  set_record(s, r, REC_Y, field(s, DP_AT_Y));
+  set_record(s, r, REC_PICTURES_BANK, 0x008f);
+  set_record(s, r, REC_PICTURES, 0xf9e8);
+  set_record(s, r, REC_COLLIDE_ID, 0x0003);
+  set_record(s, r, REC_BORN, data(s, W_FRAME));
+  set_record(s, r, REC_PALETTE, 0x00c0);
+  set_record(s, r, REC_FLAGS, (uint16_t)(0x8008u | record_word(s, r, REC_FLAGS)));
+  spent(s, GIANT_SPIDER_RUN_AF03);
+  return stop_ay(s, 0xaf3e, 0, 0);  // `LDA #0 : TAY`
+}
+
+// Is a player within 65?
+static uint32_t look(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD9D);
+  return stop_axy(s, 0xada4, 0x0041, field(s, DP_X), field(s, DP_Y));
+}
+
+static uint32_t record_handled(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AF42);
+  back_to(s, 0xad9b);
+  set_field(s, DP_COUNT, 0);
+  spent(s, GIANT_SPIDER_RUN_AD9B);
+  return look(s);
+}
+
+// Its two pictures by turns, forty ticks each, five ticks at a time.
+static uint32_t blink(GiantSpider* s, uint16_t count) {
+  set_field(s, DP_COUNT, count);
+  const uint16_t i = half(s, half(s, count & 0x0008u));
+  set_record(s, field(s, DP_RECORD), REC_PICTURES,
+             data(s, (uint16_t)(T_BLINK + i)));
+  spent(s, GIANT_SPIDER_RUN_ADB6);
+  return stop_a(s, 0xadc9, 0x0005);
+}
+
+static uint32_t cry(GiantSpider* s);
+
+// A player near, or the next blink; every 225 ticks a sound.
+static uint32_t looked(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADA8);
+  if (took(s, s->c->a != 0)) {
+    PORT_COVER(giant_spider_seen);
+    return cry(s);
+  }
+  const uint16_t count = (uint16_t)(field(s, DP_COUNT) - 1);
+  spent(s, GIANT_SPIDER_RUN_ADAB);
+  if (took(s, !negative(count))) {
+    PORT_COVER(giant_spider_blinks);
+    return blink(s, count);
+  }
+  PORT_COVER(giant_spider_blink_heard);
+  spent(s, GIANT_SPIDER_RUN_ADB0);
+  return jsr(s, 0xadb0, 0xaf43);
+}
+
+// `$83:AF43`: sound `$27`, only while `$1F52` is 3.
+static uint32_t calls_out(GiantSpider* s) {
+  const uint16_t sounds = data(s, W_SOUNDS);
+  at_least(s, sounds, 0x0003);
+  spent(s, GIANT_SPIDER_RUN_AF43);
+  if (took(s, sounds != 0x0003)) {
+    PORT_COVER(giant_spider_quiet);
+    spent(s, GIANT_SPIDER_RUN_AF52);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_heard);
+  spent(s, GIANT_SPIDER_RUN_AF4B);
+  return stop_a(s, 0xaf4e, 0x0027);
+}
+
+static uint32_t called_out(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AF52);
+  return rts(s);
+}
+
+static uint32_t blink_heard(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADB3);
+  return blink(s, 0x002c);
+}
+
+static uint32_t blinked(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADCD);
+  took(s, true);
+  return look(s);
+}
+
+// A player near: two sounds and two lists of pictures, and it is put up on
+// its layer.
+static uint32_t cry(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADCF);
+  return stop_a(s, 0xadd2, 0x0005);
+}
+
+static uint32_t cry_heard(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADD6);
+  return stop_a(s, 0xadd9, 0xb65a);
+}
+
+static uint32_t rise_played(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADDD);
+  return stop_a(s, 0xade0, 0x0023);
+}
+
+static uint32_t cry2_heard(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ADE4);
+  return stop_a(s, 0xade7, 0xb678);
+}
+
+static uint32_t rise2_played(GiantSpider* s) {
+  set_data(s, W_PLANE_X, less(s, field(s, DP_X), 0x0011));
+  set_data(s, W_PLANE_Y, less(s, field(s, DP_Y), 0x0012));
+  spent(s, GIANT_SPIDER_RUN_ADEB);
+  return jsr(s, 0xadfd, 0xa51a);
+}
+
+// `$83:A51A`: the layer's scroll, from where it is and where it is drawn.
+static uint32_t scroll(GiantSpider* s) {
+  set_data(s, W_PLANE_SCROLL_X,
+           less(s, plus(s, data(s, W_PLANE_DX), data(s, W_PLANE_X)),
+                data(s, W_PLANE_AT_X)));
+  set_data(s, W_PLANE_SCROLL_Y,
+           less(s, plus(s, data(s, W_PLANE_DY), data(s, W_PLANE_Y)),
+                data(s, W_PLANE_AT_Y)));
+  spent(s, GIANT_SPIDER_RUN_A51A);
+  return rts(s);
+}
+
+// `$83:A448`: picture `picture` on its layer, mirrored when `$50` is
+// negative, and sent: by `boss_bg_queue`, or `boss_bg_queue_flip` when it
+// faces any way but the first.
+static uint32_t picture(GiantSpider* s, uint16_t picture) {
+  const uint16_t at = fours(s, picture);
+  set_data(s, W_FIGURE, data(s, (uint16_t)(T_FIGURES + at)));
+  set_data(s, W_FIGURE_BANK, data(s, (uint16_t)(T_FIGURES + 2 + at)));
+  uint16_t dx = data(s, (uint16_t)(T_FIGURE_AT + at));
+  const uint16_t facing = field(s, DP_FACING);
+  s->c->a = dx;
+  bit16(s->c, facing);  // `BIT $50`: N and V
+  s->k->v_unknown = false;
+  spent(s, GIANT_SPIDER_RUN_A448);
+  if (!took(s, !negative(facing))) {
+    PORT_COVER(giant_spider_picture_mirrored);
+    dx = (uint16_t)(0 - dx);
+    spent(s, GIANT_SPIDER_RUN_A45E);
+  }
+  set_data(s, W_PLANE_DX, dx);
+  set_data(s, W_PLANE_DY, data(s, (uint16_t)(T_FIGURE_AT + 2 + at)));
+  spent(s, GIANT_SPIDER_RUN_A462);
+  const bool flips = took(s, facing != 0);
+  if (flips) {
+    PORT_COVER(giant_spider_picture_flips);
+    spent(s, GIANT_SPIDER_RUN_A474);
+    jsr(s, 0xa474, 0xa437);
+  } else {
+    PORT_COVER(giant_spider_picture_shown);
+    spent(s, GIANT_SPIDER_RUN_A46F);
+    jsr(s, 0xa46f, 0xa426);
+  }
+  set_data(s, W_PLANE_AT_X, 0x0050);
+  set_data(s, W_PLANE_AT_Y, 0x0050);
+  spent(s, flips ? GIANT_SPIDER_RUN_A437 : GIANT_SPIDER_RUN_A426);
+  s->c->a = 0x0050;
+  return stop_nz(s, flips ? 0xa443 : 0xa432, 0x0050);
+}
+
+// ...sent: back from it.
+static uint32_t picture_up(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A436);
+  back_to(s, 0xa472);
+  spent(s, GIANT_SPIDER_RUN_A472);
+  took(s, true);
+  spent(s, GIANT_SPIDER_RUN_A477);
+  return rts(s);
+}
+
+static uint32_t picture_flip_up(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A447);
+  back_to(s, 0xa477);
+  spent(s, GIANT_SPIDER_RUN_A477);
+  return rts(s);
+}
+
+static uint32_t risen(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AE00);
+  jsr(s, 0xae03, 0xa448);
+  return picture(s, 0x0004);
+}
+
+// Its record shows two pictures, twelve ticks each, with its cry.
+static uint32_t turn_heard(GiantSpider* s);
+
+static uint32_t rise_turns(GiantSpider* s) {
+  set_field(s, DP_COUNT, 0x0002);
+  spent(s, GIANT_SPIDER_RUN_AE06);
+  spent(s, GIANT_SPIDER_RUN_AE0B);
+  return stop_a(s, 0xae0e, 0x0023);
+}
+
+static uint32_t turn_heard(GiantSpider* s) {
+  const uint16_t count = (uint16_t)(field(s, DP_COUNT) - 1);
+  spent(s, GIANT_SPIDER_RUN_AE12);
+  if (took(s, negative(count))) {
+    spent(s, GIANT_SPIDER_RUN_AE2F);
+    return jsr(s, 0xae2f, 0xaf43);
+  }
+  PORT_COVER(giant_spider_rise_turn);
+  set_field(s, DP_COUNT, count);
+  const uint16_t i = twice(s, count & 0x0001u);
+  set_record(s, field(s, DP_RECORD), REC_PICTURES,
+             data(s, (uint16_t)(T_RISE + i)));
+  spent(s, GIANT_SPIDER_RUN_AE17);
+  return stop_a(s, 0xae29, 0x000c);
+}
+
+static uint32_t turned(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AE2D);
+  took(s, true);
+  return turn_heard(s);
+}
+
+// The mosaic a step coarser every five ticks for fifteen, or finer, with a
+// puff about it by a draw: 200 in 256 coarser, 160 finer.
+static uint32_t mosaic_step(GiantSpider* s, bool coarser) {
+  const uint16_t count = (uint16_t)(field(s, DP_COUNT) - 1);
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE3E : GIANT_SPIDER_RUN_AEA3);
+  if (took(s, negative(count))) {
+    if (coarser) {
+      spent(s, GIANT_SPIDER_RUN_AE8F);
+      return jsr(s, 0xae8f, 0xa537);
+    }
+    set_field(s, DP_COUNT, 0);
+    spent(s, GIANT_SPIDER_RUN_AEF4);
+    return rts(s);
+  }
+  set_field(s, DP_COUNT, count);
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE43 : GIANT_SPIDER_RUN_AEA8);
+  return stop_ay(s, coarser ? 0xae4b : 0xaeb0, 0xb0ec, GIANT_SPIDER_BANK);
+}
+
+static uint32_t rise_mosaic(GiantSpider* s) {
+  set_mosaic(s, 0);
+  set_field(s, DP_COUNT, 0x000f);
+  spent(s, GIANT_SPIDER_RUN_AE32);
+  return mosaic_step(s, true);
+}
+
+static uint32_t mosaic_asked(GiantSpider* s, bool coarser) {
+  set_mosaic(s, (uint16_t)(mosaic(s) + (coarser ? 1 : -1)));
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE4F : GIANT_SPIDER_RUN_AEB4);
+  return stop_a(s, coarser ? 0xae5b : 0xaec0, 0x0005);
+}
+
+static uint32_t mosaic_waited(GiantSpider* s, bool coarser) {
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE5F : GIANT_SPIDER_RUN_AEC4);
+  const uint16_t r = draw(s, coarser ? 0xae5f : 0xaec4);
+  const bool none = at_least(s, r, coarser ? 0x00c8 : 0x00a0);
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE63 : GIANT_SPIDER_RUN_AEC8);
+  if (took(s, none)) {
+    PORT_COVER(giant_spider_rise_no_puff);
+    return mosaic_step(s, coarser);
+  }
+  PORT_COVER(giant_spider_rise_puff);
+  place_about(s, T_PUFFS_AT, fours(s, field(s, DP_COUNT)));
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE68 : GIANT_SPIDER_RUN_AECD);
+  return stop_nz(s, coarser ? 0xae7d : 0xaee2, field(s, DP_AT_Y));
+}
+
+static uint32_t puff_room(GiantSpider* s, bool coarser) {
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE81 : GIANT_SPIDER_RUN_AEE6);
+  if (took(s, carry(s))) {
+    PORT_COVER(giant_spider_rise_no_room);
+    spent(s, coarser ? GIANT_SPIDER_RUN_AE8D : GIANT_SPIDER_RUN_AEF2);
+    took(s, true);
+    return mosaic_step(s, coarser);
+  }
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE83 : GIANT_SPIDER_RUN_AEE8);
+  return stop_ay(s, coarser ? 0xae89 : 0xaeee, 0xb1dd, GIANT_SPIDER_BANK);
+}
+
+static uint32_t puff_begun(GiantSpider* s, bool coarser) {
+  spent(s, coarser ? GIANT_SPIDER_RUN_AE8D : GIANT_SPIDER_RUN_AEF2);
+  took(s, true);
+  return mosaic_step(s, coarser);
+}
+
+// Risen: its picture 0, its record freed, and the mosaic finer.
+static uint32_t unflashed(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AE92);
+  jsr(s, 0xae95, 0xa448);
+  return picture(s, 0);
+}
+
+static uint32_t flashed(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AE98);
+  return stop_a(s, 0xae9a, field(s, DP_RECORD));
+}
+
+static uint32_t record_freed(GiantSpider* s) {
+  set_field(s, DP_COUNT, 0x000f);
+  spent(s, GIANT_SPIDER_RUN_AE9E);
+  return mosaic_step(s, false);
+}
+
+// --- `$83:AD16`: its six parts, its health and its handler -------------------------
+
+static uint32_t parts_begin(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD46);
+  jsr(s, 0xad46, 0xad16);
+  spent(s, GIANT_SPIDER_RUN_AD16);
+  jsr(s, 0xad16, 0xa661);
+  // `$83:A661`: no webs, from the last.
+  spent(s, GIANT_SPIDER_RUN_A661);
+  for (uint16_t at = 0x0010;; ) {
+    set_field(s, (uint16_t)(DP_WEB + at), GIANT_SPIDER_WEB_NONE);
+    at = less(s, at, 0x0008);
+    spent(s, GIANT_SPIDER_RUN_A669);
+    if (negative(at)) break;
+    took(s, true);
+  }
+  spent(s, GIANT_SPIDER_RUN_A673);
+  back_to(s, 0xad19);
+  spent(s, GIANT_SPIDER_RUN_AD19);
+  jsr(s, 0xad19, 0xac36);
+  set_field(s, DP_COUNT, 0x000a);
+  spent(s, GIANT_SPIDER_RUN_AC36);
+  return stop_nz(s, 0xac3b, 0x000a);
+}
+
+// A part's record, in A, about its place, from the last.
+static uint32_t part_made(GiantSpider* s) {
+  const uint16_t part = s->c->a;
+  const uint16_t count = field(s, DP_COUNT);
+  set_field(s, (uint16_t)(DP_RECORD + count), part);
+  const uint16_t at = twice(s, count);
+  set_record(s, part, REC_X,
+             plus(s, field(s, DP_X), data(s, (uint16_t)(T_PART_AT + at))));
+  set_record(s, part, REC_X_FRACTION, 0);
+  set_record(s, part, REC_Y,
+             plus(s, field(s, DP_Y), data(s, (uint16_t)(T_PART_AT + 2 + at))));
+  set_record(s, part, REC_PICTURES, data(s, (uint16_t)(T_PART_PICTURES + at)));
+  set_record(s, part, REC_PICTURES_BANK, 0x008f);
+  set_record(s, part, REC_COLLIDE_ID, 0x0003);
+  set_record(s, part, REC_BORN, data(s, W_FRAME));
+  set_record(s, part, REC_PALETTE, 0x0c00);
+  set_record(s, part, REC_FLAGS,
+             (uint16_t)(data(s, (uint16_t)(T_PART_PICTURES + 2 + at)) |
+                        record_word(s, part, REC_FLAGS)));
+  const uint16_t next = (uint16_t)(count - 2);
+  set_field(s, DP_COUNT, next);
+  spent(s, GIANT_SPIDER_RUN_AC3F);
+  if (took(s, !negative(next))) return stop_nz(s, 0xac3b, next);
+  PORT_COVER(giant_spider_parts_made);
+  spent(s, GIANT_SPIDER_RUN_AC8C);
+  back_to(s, 0xad1c);
+  set_field(s, DP_HEALTH, 0x0014);
+  spent(s, GIANT_SPIDER_RUN_AD1C);
+  return stop_a(s, 0xad24, 0x001e);
+}
+
+static uint32_t parts_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD28);
+  return stop_ay(s, 0xad2e, 0xb13d, GIANT_SPIDER_BANK);
+}
+
+// --- `$83:AAD2`: waiting, and a way chosen ------------------------------------
+
+// Three frames still, from the next.
+static uint32_t to_waiting(GiantSpider* s) {
+  set_field(s, DP_PICTURE_LEFT, 0x0003);
+  set_field(s, DP_STATE, 0xaadc);
+  spent(s, GIANT_SPIDER_RUN_AAD2);
+  return AT(0xaadc);
+}
+
+static uint32_t handled(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD32);
+  back_to(s, 0xad49);
+  spent(s, GIANT_SPIDER_RUN_AD49);
+  jsr(s, 0xad49, 0xaad2);
+  return to_waiting(s);
+}
+
+static uint32_t waiting(GiantSpider* s) {
+  const uint16_t left = dec_field(s, DP_PICTURE_LEFT);
+  spent(s, GIANT_SPIDER_RUN_AADC);
+  if (!took(s, negative(left))) {
+    PORT_COVER(giant_spider_waits);
+    spent(s, GIANT_SPIDER_RUN_AAE0);
+    return rts(s);
+  }
+  // `$83:AAE1`: a way at random of eight, and going.
+  PORT_COVER(giant_spider_chooses);
+  spent(s, GIANT_SPIDER_RUN_AAE1);
+  set_field(s, DP_WAY,
+            twice(s, (uint16_t)((draw(s, 0xaae1) & 0x0007u) + 1)));
+  spent(s, GIANT_SPIDER_RUN_AAE5);
+  set_field(s, DP_STUNG, 0);
+  set_field(s, DP_PICTURE_TICKS, 0x0002);
+  set_field(s, DP_STATE, 0xaafc);
+  spent(s, GIANT_SPIDER_RUN_AAEF);
+  return rts(s);
+}
+
+// --- Each frame ---------------------------------------------------------------------
+
+// Its state, by `PEA $AD58 : LDA $44 : DEC : PHA : RTS`.
+static uint32_t frame(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD4C);
+  return jsr(s, 0xad4c, 0xa537);
+}
+
+static uint32_t picture_flashed(GiantSpider* s) {
+  set_field(s, DP_HIT_BY, 0);
+  push16(s->w, s->c, 0xad58);
+  s->c->a = (uint16_t)(field(s, DP_STATE) - 1);
+  push16(s->w, s->c, s->c->a);
+  spent(s, GIANT_SPIDER_RUN_AD4F);
+  const uint32_t state = rts(s);
+  if (state != AT(0xaadc) && state != AT(0xaafc) && state != AT(0xab58) &&
+      state != AT(0xac13))
+    s->k->lost = true;
+  return state;
+}
+
+static uint32_t state_done(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD59);
+  return stop_a(s, 0xad5c, 1);
+}
+
+// `$83:A541`: the next of its four pictures, every `$4C` frames.
+static uint32_t frame_woke(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD60);
+  jsr(s, 0xad60, 0xa541);
+  const uint16_t left = dec_field(s, DP_PICTURE_LEFT);
+  spent(s, GIANT_SPIDER_RUN_A541);
+  if (!took(s, !negative(left))) {
+    PORT_COVER(giant_spider_next_picture);
+    set_field(s, DP_PICTURE_LEFT, field(s, DP_PICTURE_TICKS));
+    set_field(s, DP_PICTURE, (uint16_t)((field(s, DP_PICTURE) + 1) & 0x0003u));
+    spent(s, GIANT_SPIDER_RUN_A545);
+  }
+  spent(s, GIANT_SPIDER_RUN_A551);
+  back_to(s, 0xad63);
+  spent(s, GIANT_SPIDER_RUN_AD63);
+  return jsr(s, 0xad63, 0xa580);
+}
+
+// `$83:A580`: a part's little script, or a life gone.
+static uint32_t plays_next(GiantSpider* s);
+
+static uint32_t plays_or_life(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A580);
+  if (!took(s, field(s, DP_BROKEN) == 0)) {
+    spent(s, GIANT_SPIDER_RUN_A584);
+    return AT(0xa5c9);
+  }
+  spent(s, GIANT_SPIDER_RUN_A587);
+  if (took(s, field(s, DP_PLAYS) == 0)) return AT(0xa5ab);
+  return plays_next(s);
+}
+
+// The script's next picture, when its frames are out; a picture of nought
+// ends it.
+static uint32_t plays_next(GiantSpider* s) {
+  const uint16_t left = dec_field(s, DP_PLAYS_LEFT);
+  spent(s, GIANT_SPIDER_RUN_A58B);
+  if (took(s, !negative(left))) {
+    spent(s, GIANT_SPIDER_RUN_A5A7);
+    return rts(s);
+  }
+  const uint16_t part = field(s, DP_PLAYS);
+  const uint16_t script = field(s, DP_PLAYS_SCRIPT);
+  const uint16_t pictures = data(s, script);
+  spent(s, GIANT_SPIDER_RUN_A58F);
+  if (took(s, pictures == 0)) {
+    PORT_COVER(giant_spider_plays_ends);
+    set_field(s, DP_PLAYS, 0);
+    spent(s, GIANT_SPIDER_RUN_A5A8);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_plays);
+  set_record(s, part, REC_PICTURES, pictures);
+  set_field(s, DP_PLAYS_LEFT, data(s, (uint16_t)(script + 2)));
+  set_field(s, DP_PLAYS_SCRIPT, plus(s, script, 0x0004));
+  spent(s, GIANT_SPIDER_RUN_A595);
+  return rts(s);
+}
+
+// `$83:A5AB`: one of its parts, by a draw, begins a script, if it wears a
+// picture.
+static uint32_t plays_begin(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A5AB);
+  const uint16_t which = draw(s, 0xa5ab) & 0x001cu;
+  const uint16_t part = field(s, data(s, (uint16_t)(T_PLAYS_PART + which)));
+  spent(s, GIANT_SPIDER_RUN_A5AF);
+  if (took(s, record_word(s, part, REC_PICTURES) == 0)) {
+    PORT_COVER(giant_spider_plays_gone);
+    spent(s, GIANT_SPIDER_RUN_A5A7);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_plays_begins);
+  set_field(s, DP_PLAYS, part);
+  set_field(s, DP_PLAYS_SCRIPT, data(s, (uint16_t)(T_PLAYS_SCRIPT + which)));
+  set_field(s, DP_PLAYS_LEFT, 0);
+  spent(s, GIANT_SPIDER_RUN_A5BE);
+  took(s, true);
+  return plays_next(s);
+}
+
+// A life gone: a part's pictures cleared, its colours another set's, and
+// its health again. The last time, the colours alone; past it, nothing.
+static uint32_t life_lost(GiantSpider* s) {
+  const uint16_t lives = field(s, DP_LIVES);
+  spent(s, GIANT_SPIDER_RUN_A5C9);
+  if (took(s, lives == 0)) {
+    PORT_COVER(giant_spider_last_life);
+    spent(s, GIANT_SPIDER_RUN_A5DA);
+    jsr(s, 0xa5da, 0xa608);
+    spent(s, GIANT_SPIDER_RUN_A608);
+    return stop_ay(s, 0xa60e, 0xfb1c, GIANT_SPIDER_BANK);
+  }
+  spent(s, GIANT_SPIDER_RUN_A5CD);
+  if (took(s, !negative(lives))) {
+    PORT_COVER(giant_spider_life_lost);
+    spent(s, GIANT_SPIDER_RUN_A5D2);
+    jsr(s, 0xa5d2, 0xa5fd);
+    const uint16_t part = field(s, (uint16_t)(DP_PART + lives));
+    set_record(s, part, REC_PICTURES, 0);
+    set_record(s, part, REC_PICTURES_BANK, 0);
+    spent(s, GIANT_SPIDER_RUN_A5FD);
+    return stop_ay(s, 0xa60e, 0xfb1c, GIANT_SPIDER_BANK);
+  }
+  PORT_COVER(giant_spider_dies);
+  spent(s, GIANT_SPIDER_RUN_A5CF);
+  spent(s, GIANT_SPIDER_RUN_A5A7);
+  return rts(s);
+}
+
+static uint32_t life_coloured(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A612);
+  return rts(s);
+}
+
+// ...20 health, or the last time 45; ten less on level 36. And a script.
+static uint32_t health_again(GiantSpider* s, uint16_t health) {
+  set_field(s, DP_HEALTH, health);
+  const bool on_36 = data(s, W_LEVEL) == LEVEL_36;
+  at_least(s, data(s, W_LEVEL), LEVEL_36);
+  spent(s, GIANT_SPIDER_RUN_A5E0);
+  if (!took(s, !on_36)) {
+    PORT_COVER(giant_spider_life_36);
+    set_field(s, DP_HEALTH, less(s, health, 0x000a));
+    spent(s, GIANT_SPIDER_RUN_A5EA);
+  }
+  set_field(s, DP_BROKEN, 0);
+  set_field(s, DP_LIVES, (uint16_t)(field(s, DP_LIVES) - 2));
+  set_field(s, DP_PLAYS, 0);
+  spent(s, GIANT_SPIDER_RUN_A5F0);
+  return plays_begin(s);
+}
+
+static uint32_t life_part_gone(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A5D5);
+  took(s, true);
+  return health_again(s, 0x0014);
+}
+
+static uint32_t life_last_gone(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A5DD);
+  return health_again(s, 0x002d);
+}
+
+// `$83:A674`: its three webs, from the last.
+static uint32_t web_next(GiantSpider* s);
+
+static uint32_t webs(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD66);
+  jsr(s, 0xad66, 0xa674);
+  set_field(s, DP_COUNT, 0x0010);
+  spent(s, GIANT_SPIDER_RUN_A674);
+  return web_next(s);
+}
+
+static uint32_t web(GiantSpider* s);
+
+static uint32_t web_next(GiantSpider* s) {
+  const uint16_t at = field(s, DP_COUNT);
+  const uint16_t web_record = field(s, (uint16_t)(DP_WEB + at));
+  at_least(s, web_record, GIANT_SPIDER_WEB_NONE);
+  spent(s, GIANT_SPIDER_RUN_A679);
+  if (took(s, web_record == GIANT_SPIDER_WEB_NONE)) return AT(0xa685);
+  spent(s, GIANT_SPIDER_RUN_A682);
+  jsr(s, 0xa682, 0xa690);
+  return web(s);
+}
+
+static uint32_t webs_on(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A685);
+  if (took(s, count_down(s, 0x0008))) return web_next(s);
+  spent(s, GIANT_SPIDER_RUN_A68F);
+  return rts(s);
+}
+
+// `$83:A6ED`: spread: of four tiles about it, those that may take one are
+// webbed, the first of them now.
+static uint32_t web_tile(GiantSpider* s);
+
+static uint32_t web_spread(GiantSpider* s, uint16_t web_record) {
+  set_field(s, DP_TO_X, tiles(s, record_word(s, web_record, REC_X)));
+  set_field(s, DP_TO_Y, tiles(s, record_word(s, web_record, REC_Y)));
+  set_field(s, DP_TEMP, 0x0018);
+  spent(s, GIANT_SPIDER_RUN_A6ED);
+  return web_tile(s);
+}
+
+// `$83:A690`: a web flies, lands, spreads, and is spread.
+static uint32_t web(GiantSpider* s) {
+  const uint16_t at = field(s, DP_COUNT);
+  const uint16_t web_record = field(s, (uint16_t)(DP_WEB + at));
+  uint16_t left = field(s, (uint16_t)(DP_WEB_LEFT + at));
+  spent(s, GIANT_SPIDER_RUN_A690);
+  if (took(s, !negative(left))) {
+    // Flying, or landed: it spreads for sixteen frames.
+    left = (uint16_t)(left - 1);
+    set_field(s, (uint16_t)(DP_WEB_LEFT + at), left);
+    spent(s, GIANT_SPIDER_RUN_A6C2);
+    if (took(s, negative(left))) {
+      PORT_COVER(giant_spider_web_lands);
+      set_field(s, (uint16_t)(DP_WEB_LEFT + at), 0xfff0);
+      set_record(s, web_record, REC_PICTURES, 0xa2bd);
+      set_record(s, web_record, REC_PICTURES_BANK, 0x0090);
+      spent(s, GIANT_SPIDER_RUN_A6DB);
+    } else {
+      PORT_COVER(giant_spider_web_flies);
+      set_record(s, web_record, REC_X,
+                 plus(s, record_word(s, web_record, REC_X),
+                      field(s, (uint16_t)(DP_WEB_DX + at))));
+      set_record(s, web_record, REC_Y,
+                 plus(s, record_word(s, web_record, REC_Y),
+                      field(s, (uint16_t)(DP_WEB_DY + at))));
+      spent(s, GIANT_SPIDER_RUN_A6C7);
+      took(s, true);
+    }
+    spent(s, GIANT_SPIDER_RUN_A6EC);
+    return rts(s);
+  }
+  left = (uint16_t)(left + 1);
+  set_field(s, (uint16_t)(DP_WEB_LEFT + at), left);
+  spent(s, GIANT_SPIDER_RUN_A696);
+  if (!took(s, negative(left))) {
+    PORT_COVER(giant_spider_web_spread);
+    spent(s, GIANT_SPIDER_RUN_A69B);
+    return web_spread(s, web_record);
+  }
+  // Spreading: a picture and a box told, every fourth frame.
+  const uint16_t gone = (uint16_t)(0 - left);
+  spent(s, GIANT_SPIDER_RUN_A6A0);
+  if ((gone & 0x0003u) != 0) {
+    spent(s, GIANT_SPIDER_RUN_A6A9);
+    spent(s, GIANT_SPIDER_RUN_A6EC);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_web_spreads);
+  took(s, true);
+  set_record(s, web_record, REC_PICTURES,
+             data(s, (uint16_t)(T_SPREAD_PICTURES + half(s, gone))));
+  const uint16_t x = record_word(s, web_record, REC_X);
+  const uint16_t y = record_word(s, web_record, REC_Y);
+  spent(s, GIANT_SPIDER_RUN_A6AC);
+  s->c->x = x;
+  s->c->y = y;
+  return jsr(s, 0xa6bc, 0xaa89);
+}
+
+// `$83:AA89`: a box 48 by 56 about the point in X and Y, told.
+static uint32_t box_told(GiantSpider* s) {
+  const uint16_t x = s->c->x, y = s->c->y;
+  const uint16_t left = less(s, x, 0x0018);
+  set_data(s, W_BOX, left);
+  set_data(s, (uint16_t)(W_BOX + 2), plus(s, left, 0x0030));
+  const uint16_t top = less(s, y, 0x0018);
+  set_data(s, (uint16_t)(W_BOX + 4), top);
+  set_data(s, (uint16_t)(W_BOX + 6), plus(s, top, 0x0038));
+  set_data(s, W_BOX_KIND, 0x0003);
+  spent(s, GIANT_SPIDER_RUN_AA89);
+  return stop_a(s, 0xaaad, 0x0003);
+}
+
+static uint32_t web_told(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AAB1);
+  return rts(s);
+}
+
+// The next of the four tiles: where it may take a web (bit 12), it does.
+static uint32_t web_tile(GiantSpider* s) {
+  const uint16_t i = field(s, DP_TEMP);
+  set_field(s, DP_TO_X,
+            plus(s, field(s, DP_TO_X), data(s, (uint16_t)(T_WEB_TILES + i))));
+  set_field(s, DP_TO_Y,
+            plus(s, field(s, DP_TO_Y), data(s, (uint16_t)(T_WEB_TILES + 2 + i))));
+  spent(s, GIANT_SPIDER_RUN_A702);
+  return stop_xy(s, 0xa718, field(s, DP_TO_X), field(s, DP_TO_Y));
+}
+
+static uint32_t web_tile_next(GiantSpider* s) {
+  const uint16_t i = less(s, field(s, DP_TEMP), 0x0008);
+  set_field(s, DP_TEMP, i);
+  spent(s, GIANT_SPIDER_RUN_A73B);
+  if (took(s, !negative(i))) return web_tile(s);
+  // All four: the web's record freed.
+  const uint16_t at = field(s, DP_COUNT);
+  const uint16_t web_record = field(s, (uint16_t)(DP_WEB + at));
+  set_field(s, (uint16_t)(DP_WEB + at), GIANT_SPIDER_WEB_NONE);
+  spent(s, GIANT_SPIDER_RUN_A745);
+  return stop_a(s, 0xa74e, web_record);
+}
+
+static uint32_t tile_read(GiantSpider* s) {
+  const uint16_t attrs = s->c->a;
+  spent(s, GIANT_SPIDER_RUN_A71C);
+  if (took(s, (attrs & 0x1000u) == 0)) {
+    PORT_COVER(giant_spider_tile_bare);
+    return web_tile_next(s);
+  }
+  PORT_COVER(giant_spider_tile_webbed);
+  uint16_t i = field(s, DP_TEMP);
+  at_least(s, data(s, W_LEVEL), LEVEL_36);
+  spent(s, GIANT_SPIDER_RUN_A721);
+  if (!took(s, data(s, W_LEVEL) == LEVEL_36)) {
+    i = plus(s, i, 0x0020);
+    spent(s, GIANT_SPIDER_RUN_A72B);
+  }
+  spent(s, GIANT_SPIDER_RUN_A72F);
+  return stop_axy(s, 0xa737, data(s, (uint16_t)(T_WEB_TILE + i)),
+                  field(s, DP_TO_X), field(s, DP_TO_Y));
+}
+
+static uint32_t tile_put(GiantSpider* s) { return web_tile_next(s); }
+
+static uint32_t web_freed(GiantSpider* s) {
+  dec_field(s, DP_WEBS);
+  spent(s, GIANT_SPIDER_RUN_A752);
+  return rts(s);
+}
+
+// Broken, it waits for its webs to be gone.
+static uint32_t webs_done(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD69);
+  if (took(s, field(s, DP_BROKEN) == 0)) return frame(s);
+  const uint16_t out = field(s, DP_WEBS);
+  spent(s, GIANT_SPIDER_RUN_AD6D);
+  if (took(s, out == 0)) return AT(0xad7a);
+  PORT_COVER(giant_spider_webs_wait);
+  spent(s, GIANT_SPIDER_RUN_AD71);
+  return stop_a(s, 0xad74, 1);
+}
+
+static uint32_t webs_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD78);
+  took(s, true);
+  return webs(s);
+}
+
+// --- Its death ----------------------------------------------------------------------
+
+// Whoever killed it paid 20,000; its six records freed, from the last.
+static uint32_t parts_free(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B10E);
+  return stop_a(s, 0xb112, field(s, (uint16_t)(DP_RECORD + field(s, DP_COUNT))));
+}
+
+static uint32_t paid(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AD85);
+  jsr(s, 0xad85, 0xb109);
+  set_field(s, DP_COUNT, 0x000a);
+  spent(s, GIANT_SPIDER_RUN_B109);
+  return parts_free(s);
+}
+
+static uint32_t dead(GiantSpider* s) {
+  PORT_COVER(giant_spider_dead);
+  const uint16_t killer = field(s, DP_HIT_BY);
+  spent(s, GIANT_SPIDER_RUN_AD7A);
+  if (took(s, killer == 0)) {
+    PORT_COVER(giant_spider_unpaid);
+    return paid(s);
+  }
+  s->c->x = 0x2000;  // `score_add`'s worth
+  s->c->a = killer;
+  return stop_nz(s, 0xad81, killer);
+}
+
+static uint32_t puffs(GiantSpider* s);
+
+// ...and its weight comes off the load. Under nought, `BMI *` hangs.
+static uint32_t part_freed(GiantSpider* s) {
+  const uint16_t count = (uint16_t)(field(s, DP_COUNT) - 2);
+  set_field(s, DP_COUNT, count);
+  spent(s, GIANT_SPIDER_RUN_B116);
+  if (took(s, !negative(count))) return parts_free(s);
+  spent(s, GIANT_SPIDER_RUN_B11E);
+  back_to(s, 0xad88);
+  const uint16_t load = less(s, data(s, W_LOAD), 0x0028);
+  set_data(s, W_LOAD, load);
+  spent(s, GIANT_SPIDER_RUN_AD88);
+  if (negative(load)) {
+    s->k->lost = true;
+    return stop_nz(s, 0xad92, load);
+  }
+  spent(s, GIANT_SPIDER_RUN_AD94);
+  jsr(s, 0xad94, 0xaf53);
+  // `$83:AF53`: twelve puffs, its colours flashing.
+  set_field(s, DP_COUNT, 0x002c);
+  spent(s, GIANT_SPIDER_RUN_AF53);
+  return puffs(s);
+}
+
+static uint32_t puffs(GiantSpider* s) {
+  place_about(s, T_PUFFS_AT, field(s, DP_COUNT));
+  spent(s, GIANT_SPIDER_RUN_AF58);
+  return stop_nz(s, 0xaf6a, field(s, DP_AT_Y));
+}
+
+// After `spawn_has_room`: a puff, or a small spider, if there is room.
+static uint32_t death_room(GiantSpider* s, int which) {
+  static const int RUNS[3] = {GIANT_SPIDER_RUN_AF6E, GIANT_SPIDER_RUN_AFF8,
+                              GIANT_SPIDER_RUN_B02D};
+  static const int BEGINS[3] = {GIANT_SPIDER_RUN_AF70, GIANT_SPIDER_RUN_AFFA,
+                                GIANT_SPIDER_RUN_B02F};
+  static const uint32_t PAST[3] = {AT(0xaf7a), AT(0xb004), AT(0xb039)};
+  static const uint16_t CALLS[3] = {0xaf76, 0xb000, 0xb035};
+  spent(s, RUNS[which]);
+  if (took(s, carry(s))) {
+    PORT_COVER(giant_spider_death_no_room);
+    return PAST[which];
+  }
+  spent(s, BEGINS[which]);
+  return stop_ay(s, CALLS[which], which == 2 ? 0xb277 : 0xb1dd,
+                 GIANT_SPIDER_BANK);
+}
+
+// Its colours flashed, and put back.
+static uint32_t flash_on(GiantSpider* s, bool second) {
+  spent(s, second ? GIANT_SPIDER_RUN_AFD3 : GIANT_SPIDER_RUN_AF7A);
+  return stop_ay(s, second ? 0xafd9 : 0xaf80, 0xffd1, 0x0097);
+}
+
+static uint32_t flash_wait(GiantSpider* s, bool second) {
+  spent(s, second ? GIANT_SPIDER_RUN_AF95 : GIANT_SPIDER_RUN_AF84);
+  return stop_a(s, second ? 0xaf98 : 0xaf87, 0x0006);
+}
+
+static uint32_t flash_off(GiantSpider* s, bool second) {
+  spent(s, second ? GIANT_SPIDER_RUN_B004 : GIANT_SPIDER_RUN_AF8B);
+  return stop_ay(s, second ? 0xb00a : 0xaf91, 0xfafc, GIANT_SPIDER_BANK);
+}
+
+static uint32_t death_coarser(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AFB2);
+  return stop_ay(s, 0xafb8, 0xb0ec, GIANT_SPIDER_BANK);
+}
+
+// ...the next of the twelve; then the mosaic coarser in fifteen steps of
+// two ticks.
+static uint32_t death_unflash_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AF9C);
+  if (took(s, count_down(s, 0x0004))) return puffs(s);
+  set_mosaic(s, 0);
+  set_field(s, DP_COUNT, 0x000f);
+  spent(s, GIANT_SPIDER_RUN_AFA6);
+  return death_coarser(s);
+}
+
+static uint32_t death_coarser_asked(GiantSpider* s) {
+  set_mosaic(s, (uint16_t)(mosaic(s) + 1));
+  spent(s, GIANT_SPIDER_RUN_AFBC);
+  return stop_a(s, 0xafc8, 0x0002);
+}
+
+static uint32_t death_steps(GiantSpider* s);
+
+// A puff on odd steps, a flash on even.
+static uint32_t death_coarser_waited(GiantSpider* s) {
+  const uint16_t count = field(s, DP_COUNT);
+  spent(s, GIANT_SPIDER_RUN_AFCC);
+  if (took(s, (count & 0x0001u) != 0)) {
+    PORT_COVER(giant_spider_death_puff);
+    place_about(s, T_PUFFS_AT, fours(s, count));
+    spent(s, GIANT_SPIDER_RUN_AFDF);
+    return stop_nz(s, 0xaff4, field(s, DP_AT_Y));
+  }
+  PORT_COVER(giant_spider_death_flash);
+  return flash_on(s, true);
+}
+
+static uint32_t death_flashed2(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AFDD);
+  took(s, true);
+  return death_steps(s);
+}
+
+static uint32_t spiders_about(GiantSpider* s);
+
+static uint32_t death_steps(GiantSpider* s) {
+  const uint16_t count = dec_field(s, DP_COUNT);
+  spent(s, GIANT_SPIDER_RUN_B00E);
+  if (took(s, count != 0)) return death_coarser(s);
+  // Five small spiders.
+  set_field(s, DP_COUNT, 0x0010);
+  spent(s, GIANT_SPIDER_RUN_B012);
+  return spiders_about(s);
+}
+
+static uint32_t spiders_about(GiantSpider* s) {
+  place_about(s, T_PUFFS_AT, field(s, DP_COUNT));
+  spent(s, GIANT_SPIDER_RUN_B017);
+  return stop_nz(s, 0xb029, field(s, DP_AT_Y));
+}
+
+static uint32_t spider_begun(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B039);
+  if (took(s, count_down(s, 0x0004))) return spiders_about(s);
+  spent(s, GIANT_SPIDER_RUN_B043);
+  return stop_a(s, 0xb046, 0x0014);
+}
+
+// What it leaves: on level 36 a gold sparkle at its place, tried every
+// tick; on 48 what comes next, once there are fewer than 18 records.
+static uint32_t sparkle_wait(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B05A);
+  return stop_a(s, 0xb05d, 1);
+}
+
+static uint32_t after_wait(GiantSpider* s) {
+  const uint16_t records = data(s, W_RECORDS);
+  const bool full = at_least(s, records, 0x0012);
+  spent(s, GIANT_SPIDER_RUN_B06F);
+  if (took(s, !full)) {
+    spent(s, GIANT_SPIDER_RUN_B080);
+    return stop_ay(s, 0xb086, 0xc687, GIANT_SPIDER_BANK);
+  }
+  PORT_COVER(giant_spider_after_waits);
+  spent(s, GIANT_SPIDER_RUN_B077);
+  return stop_a(s, 0xb07a, 0x0004);
+}
+
+static uint32_t left_behind(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B08C);
+  return stop_a(s, 0xb08f, 0x0005);
+}
+
+static uint32_t death_waited(GiantSpider* s) {
+  set_field(s, DP_AT_X, field(s, DP_X));
+  set_field(s, DP_AT_Y, field(s, DP_Y));
+  const uint16_t level = data(s, W_LEVEL);
+  at_least(s, level, LEVEL_36);
+  spent(s, GIANT_SPIDER_RUN_B04A);
+  if (took(s, level != LEVEL_36)) {
+    PORT_COVER(giant_spider_leaves_48);
+    return after_wait(s);
+  }
+  PORT_COVER(giant_spider_leaves_36);
+  return sparkle_wait(s);
+}
+
+static uint32_t sparkle_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B061);
+  return stop_ay(s, 0xb067, 0xb55e, GIANT_SPIDER_BANK);
+}
+
+// Begun, or not: `thread_spawn`'s Z.
+static uint32_t sparkle_begun(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B06B);
+  if (took(s, flag(s->c, PORT_P_Z))) {
+    PORT_COVER(giant_spider_sparkle_again);
+    return sparkle_wait(s);
+  }
+  spent(s, GIANT_SPIDER_RUN_B06D);
+  took(s, true);
+  return left_behind(s);
+}
+
+static uint32_t after_waited(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B07E);
+  took(s, true);
+  return after_wait(s);
+}
+
+static uint32_t after_begun(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B08A);
+  if (took(s, flag(s->c, PORT_P_Z))) {
+    PORT_COVER(giant_spider_after_again);
+    return after_wait(s);
+  }
+  return left_behind(s);
+}
+
+// After `boss_bg_clear`: no Snakeoid up; on level 36 the map's block at
+// (6, 1) put down as the one after it; the mosaic ended.
+static uint32_t blanked(GiantSpider* s) {
+  wram_w16(s->w, W7E_SNAKEOID_UP, 0);
+  spent(s, GIANT_SPIDER_RUN_B097);
+  jsr(s, 0xb09e, 0xb11f);
+  const uint16_t level = data(s, W_LEVEL);
+  at_least(s, level, LEVEL_36);
+  spent(s, GIANT_SPIDER_RUN_B11F);
+  if (took(s, level != LEVEL_36)) {
+    spent(s, GIANT_SPIDER_RUN_B13C);
+    back_to(s, 0xb0a1);
+    spent(s, GIANT_SPIDER_RUN_B0A1);
+    return stop_ay(s, 0xb0a7, 0xb100, GIANT_SPIDER_BANK);
+  }
+  PORT_COVER(giant_spider_tile_36);
+  spent(s, GIANT_SPIDER_RUN_B127);
+  return stop_xy(s, 0xb12d, 0x0006, 0x0001);
+}
+
+static uint32_t tile_looked(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B131);
+  return stop_axy(s, 0xb138, (uint16_t)(s->c->a + 1), 0x0006, 0x0001);
+}
+
+static uint32_t tile_set(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_B13C);
+  back_to(s, 0xb0a1);
+  spent(s, GIANT_SPIDER_RUN_B0A1);
+  return stop_ay(s, 0xb0a7, 0xb100, GIANT_SPIDER_BANK);
+}
+
+static uint32_t mosaic_ended(GiantSpider* s) {
+  PORT_COVER(giant_spider_ends);
+  spent(s, GIANT_SPIDER_RUN_B0AB);
+  back_to(s, 0xad97);
+  return STOP | AT(0xad97);
+}
+
+// --- `$83:A537`: its picture on its layer, and its flash -----------------------------
+
+// When its layer's DMA is free and the picture it wants is not up, it goes
+// up.
+static uint32_t picture_put(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A537);
+  jsr(s, 0xa537, 0xa4f1);
+  set_data(s, W_PLANE_X, field(s, DP_X));
+  set_data(s, W_PLANE_Y, field(s, DP_Y));
+  spent(s, GIANT_SPIDER_RUN_A4F1);
+  jsl(s, 0xa4fb);
+  const uint16_t busy = data(s, W_BG_DMA_CURSOR);
+  spent(s, GIANT_SPIDER_RUN_80E0);
+  rtl(s);
+  spent(s, GIANT_SPIDER_RUN_A4FF);
+  if (took(s, busy != 0)) {
+    PORT_COVER(giant_spider_picture_waits);
+    spent(s, GIANT_SPIDER_RUN_A511);
+    return rts(s);
+  }
+  const uint16_t want = field(s, DP_PICTURE);
+  at_least(s, want, field(s, DP_SHOWN));
+  spent(s, GIANT_SPIDER_RUN_A501);
+  if (took(s, want == field(s, DP_SHOWN))) {
+    spent(s, GIANT_SPIDER_RUN_A511);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_picture_put);
+  set_field(s, DP_SHOWN, want);
+  const uint16_t figure = data(s, (uint16_t)(T_PICTURE_FIGURE + twice(s, want)));
+  spent(s, GIANT_SPIDER_RUN_A507);
+  jsr(s, 0xa50e, 0xa448);
+  return picture(s, figure);
+}
+
+static uint32_t picture_back(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A511);
+  return rts(s);
+}
+
+// `$83:A4A0`: its flash: two frames with each part's bit 4 set, and its
+// colours the flash's on its last life; then off.
+static uint32_t set_parts(GiantSpider* s, bool on, int first, int each) {
+  spent(s, first);
+  for (uint16_t at = 0x000a;;) {
+    const uint16_t part = field(s, (uint16_t)(DP_RECORD + at));
+    const uint16_t flags = record_word(s, part, REC_FLAGS);
+    set_record(s, part, REC_FLAGS,
+               on ? (uint16_t)(flags | 0x0010u) : (uint16_t)(flags & 0xffefu));
+    at = (uint16_t)(at - 2);
+    spent(s, each);
+    if (negative(at)) break;
+    took(s, true);
+  }
+  return 0;
+}
+
+static uint32_t flash(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A53A);
+  jsr(s, 0xa53a, 0xa4a0);
+  spent(s, GIANT_SPIDER_RUN_A4A0);
+  if (!took(s, field(s, DP_FLASH) == 0)) {
+    const uint16_t left = dec_field(s, DP_FLASH);
+    spent(s, GIANT_SPIDER_RUN_A4A4);
+    if (took(s, left != 0)) {
+      PORT_COVER(giant_spider_flashing);
+      spent(s, GIANT_SPIDER_RUN_A4F0);
+      return rts(s);
+    }
+    PORT_COVER(giant_spider_unflash);
+    set_parts(s, false, GIANT_SPIDER_RUN_A4A8, GIANT_SPIDER_RUN_A4AB);
+    spent(s, GIANT_SPIDER_RUN_A4BA);
+    return stop_ay(s, 0xa4c0, 0xfafc, GIANT_SPIDER_BANK);
+  }
+  const uint16_t hit = field(s, DP_HIT);
+  s->c->a = 0;
+  bit16(s->c, hit);  // `BIT $56`: N and V
+  s->k->v_unknown = false;
+  spent(s, GIANT_SPIDER_RUN_A4C5);
+  if (took(s, !negative(hit))) {
+    spent(s, GIANT_SPIDER_RUN_A4F0);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_flash);
+  set_field(s, DP_HIT, 0);
+  set_field(s, DP_FLASH, 0x0002);
+  spent(s, GIANT_SPIDER_RUN_A4C9);
+  if (took(s, field(s, DP_LIVES) != 0)) return AT(0xa4de);
+  PORT_COVER(giant_spider_flash_last);
+  spent(s, GIANT_SPIDER_RUN_A4D4);
+  return stop_ay(s, 0xa4da, 0xfb1c, GIANT_SPIDER_BANK);
+}
+
+static uint32_t flash_parts(GiantSpider* s) {
+  set_parts(s, true, GIANT_SPIDER_RUN_A4DE, GIANT_SPIDER_RUN_A4E1);
+  spent(s, GIANT_SPIDER_RUN_A4F0);
+  return rts(s);
+}
+
+static uint32_t flash_coloured(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A4C4);
+  return rts(s);
+}
+
+static uint32_t flash_done(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A53D);
+  return jsr(s, 0xa53d, 0xa51a);
+}
+
+static uint32_t picture_flash_done(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A540);
+  return rts(s);
+}
+
+// --- `$83:AAFC`: going its way ----------------------------------------------------
+
+// `$83:A87B`: the nearest within A of the point in X and Y, if it is a
+// player; and then which way.
+static uint32_t nearest(GiantSpider* s, uint16_t within, uint16_t x,
+                        uint16_t y) {
+  set_field(s, DP_TEMP, within);
+  spent(s, GIANT_SPIDER_RUN_A87B);
+  return stop_xy(s, 0xa87d, x, y);
+}
+
+static uint32_t going(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AAFC);
+  jsr(s, 0xab03, 0xa87b);
+  return nearest(s, 0x0008, field(s, DP_X), field(s, DP_Y));
+}
+
+static uint32_t nobody(GiantSpider* s) {
+  s->c->a = 0;
+  s->c->x = 0;
+  s->c->y = 0;
+  spent(s, GIANT_SPIDER_RUN_A8AF);
+  return rts(s);
+}
+
+// `$83:A8B5`: which way the point is from it, of eight, by the signs of the
+// differences. `ADC` with the carry each `CMP` left.
+static uint16_t bearing(GiantSpider* s, uint16_t x, uint16_t y) {
+  set_data(s, W_BEARING_X, x);
+  set_data(s, W_BEARING_Y, y);
+  uint16_t at = 0;
+  at_least(s, field(s, DP_Y), y);
+  spent(s, GIANT_SPIDER_RUN_A8B5);
+  if (!took(s, field(s, DP_Y) == y)) {
+    at = fours(s, adc(s, at, 0x0001));
+    spent(s, GIANT_SPIDER_RUN_A8C5);
+  }
+  at_least(s, field(s, DP_X), x);
+  spent(s, GIANT_SPIDER_RUN_A8CC);
+  if (!took(s, field(s, DP_X) == x)) {
+    at = adc(s, at, 0x0001);
+    spent(s, GIANT_SPIDER_RUN_A8D3);
+  }
+  const uint16_t way = bus_r16(s->w, s->rom, T_BEARING + at) & 0x00ffu;
+  spent(s, GIANT_SPIDER_RUN_A8D8);
+  return way;
+}
+
+// Back from `actor_nearest`: who, in X, and how far, in A.
+static uint32_t bearing_found(GiantSpider* s) {
+  const uint16_t gap = s->c->a, who = s->c->x;
+  const bool far = at_least(s, gap, field(s, DP_TEMP));
+  spent(s, GIANT_SPIDER_RUN_A881);
+  if (took(s, far)) {
+    PORT_COVER(giant_spider_nobody_near);
+    return nobody(s);
+  }
+  set_field(s, DP_TEMP, gap);
+  const uint16_t id = record_word(s, who, REC_COLLIDE_ID);
+  static const struct {
+    uint16_t id;
+    int run;
+  } PLAYERS[] = {{0x0005, GIANT_SPIDER_RUN_A885},
+                 {0x0006, GIANT_SPIDER_RUN_A88F},
+                 {0x0038, GIANT_SPIDER_RUN_A894},
+                 {0x0001, GIANT_SPIDER_RUN_A899}};
+  bool player = false;
+  for (int i = 0; i < 4 && !player; i++) {
+    at_least(s, id, PLAYERS[i].id);
+    spent(s, PLAYERS[i].run);
+    player = took(s, id == PLAYERS[i].id);
+  }
+  if (!player) {
+    PORT_COVER(giant_spider_other_near);
+    spent(s, GIANT_SPIDER_RUN_A89E);
+    took(s, true);
+    return nobody(s);
+  }
+  PORT_COVER(giant_spider_player_near);
+  push16(s->w, s->c, who);
+  spent(s, GIANT_SPIDER_RUN_A8A0);
+  jsr(s, 0xa8a8, 0xa8b5);
+  s->c->a = bearing(s, record_word(s, who, REC_X), record_word(s, who, REC_Y));
+  back_to(s, 0xa8ab);
+  s->c->x = pull16(s->w, s->c);
+  s->c->y = field(s, DP_TEMP);
+  spent(s, GIANT_SPIDER_RUN_A8AB);
+  return rts(s);
+}
+
+// `$83:A8ED`: could it stand where it would go? Three probes, each asked of
+// its own wide test and the map's edge. Every 32 ticks each probe tells a
+// box about itself.
+static uint32_t probe(GiantSpider* s) {
+  const uint16_t at = field(s, DP_COUNT);
+  set_field(s, DP_PROBE_X,
+            plus(s, field(s, DP_TO_X), data(s, (uint16_t)(T_PROBES + at))));
+  set_field(s, DP_PROBE_Y,
+            plus(s, field(s, DP_TO_Y), data(s, (uint16_t)(T_PROBES + 2 + at))));
+  spent(s, GIANT_SPIDER_RUN_A8F2);
+  if (took(s, (data(s, W_TICK) & 0x001fu) != 0)) return AT(0xa913);
+  PORT_COVER(giant_spider_probe_told);
+  spent(s, GIANT_SPIDER_RUN_A90C);
+  jsr(s, 0xa910, 0xaa89);
+  s->c->x = field(s, DP_PROBE_X);
+  s->c->y = field(s, DP_PROBE_Y);
+  return AT(0xaa89);
+}
+
+static uint32_t probe_ground(GiantSpider* s) {
+  const uint16_t x = field(s, DP_PROBE_X), y = field(s, DP_PROBE_Y);
+  spent(s, GIANT_SPIDER_RUN_A913);
+  push16(s->w, s->c, 0xa919);  // `JSR $A97C`
+  const bool blocked = wide(s, x, y);
+  pull16(s->w, s->c);          // ...and its `RTS`, in the blocks it ran
+  spent(s, GIANT_SPIDER_RUN_A91A);
+  if (took(s, blocked)) {
+    PORT_COVER(giant_spider_probe_wide);
+    spent(s, GIANT_SPIDER_RUN_A96F);
+    return rts(s);
+  }
+  spent(s, GIANT_SPIDER_RUN_A91C);
+  return stop_xy(s, 0xa920, x, y);
+}
+
+static uint32_t way_ahead(GiantSpider* s) {
+  const uint16_t at = twice(s, field(s, DP_WAY));
+  set_field(s, DP_TO_X,
+            plus(s, data(s, (uint16_t)(T_WAY_STEP + at)), field(s, DP_X)));
+  set_field(s, DP_TO_Y,
+            plus(s, data(s, (uint16_t)(T_WAY_STEP + 2 + at)), field(s, DP_Y)));
+  spent(s, GIANT_SPIDER_RUN_AB06);
+  jsr(s, 0xab1a, 0xa8ed);
+  set_field(s, DP_COUNT, 0x0008);
+  spent(s, GIANT_SPIDER_RUN_A8ED);
+  return probe(s);
+}
+
+// All three stand: it is there, and so are its parts, and its mouth's
+// picture is its way's.
+static uint32_t ground(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_A924);
+  if (took(s, carry(s))) {
+    PORT_COVER(giant_spider_probe_ground);
+    spent(s, GIANT_SPIDER_RUN_A96F);
+    return rts(s);
+  }
+  spent(s, GIANT_SPIDER_RUN_A926);
+  if (took(s, count_down(s, 0x0004))) return probe(s);
+  PORT_COVER(giant_spider_steps);
+  const uint16_t x = field(s, DP_TO_X), y = field(s, DP_TO_Y);
+  set_field(s, DP_X, x);
+  set_field(s, DP_Y, y);
+  set_field(s, DP_COUNT, 0x000a);
+  spent(s, GIANT_SPIDER_RUN_A930);
+  for (;;) {
+    const uint16_t count = field(s, DP_COUNT);
+    const uint16_t part = field(s, (uint16_t)(DP_RECORD + count));
+    const uint16_t at = twice(s, count);
+    set_record(s, part, REC_X, plus(s, x, data(s, (uint16_t)(T_PART_AT + at))));
+    set_record(s, part, REC_Y, plus(s, y, data(s, (uint16_t)(T_PART_AT + 2 + at))));
+    const uint16_t next = (uint16_t)(count - 2);
+    set_field(s, DP_COUNT, next);
+    spent(s, GIANT_SPIDER_RUN_A93D);
+    if (negative(next)) break;
+    took(s, true);
+  }
+  const uint16_t at = plus(s, twice(s, field(s, DP_WAY)), 0x0020);
+  set_record(s, field(s, DP_PART), REC_PICTURES,
+             data(s, (uint16_t)(T_WAY_STEP + at)));
+  set_c(s->c, false);
+  spent(s, GIANT_SPIDER_RUN_A95E);
+  return rts(s);
+}
+
+// Stopped, and it stands and chooses again; or by a draw of 4 in 256
+// spiders, or of 25 webs, or on its way.
+static uint32_t probed(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AB1D);
+  if (!took(s, !carry(s))) {
+    PORT_COVER(giant_spider_stopped);
+    spent(s, GIANT_SPIDER_RUN_AB1F);
+    return to_waiting(s);
+  }
+  spent(s, GIANT_SPIDER_RUN_AB22);
+  const bool not_spiders = at_least(s, draw(s, 0xab22), 0x0004);
+  spent(s, GIANT_SPIDER_RUN_AB26);
+  if (took(s, !not_spiders)) {
+    PORT_COVER(giant_spider_to_spiders);
+    spent(s, GIANT_SPIDER_RUN_AB39);
+    return AT(0xab3f);
+  }
+  spent(s, GIANT_SPIDER_RUN_AB2B);
+  const bool not_webs = at_least(s, draw(s, 0xab2b), 0x0019);
+  spent(s, GIANT_SPIDER_RUN_AB2F);
+  if (took(s, !not_webs)) {
+    PORT_COVER(giant_spider_to_webs);
+    spent(s, GIANT_SPIDER_RUN_AB3C);
+    return AT(0xabdb);
+  }
+  PORT_COVER(giant_spider_goes_on);
+  spent(s, GIANT_SPIDER_RUN_AB34);
+  return rts(s);
+}
+
+// `$83:A552`: the mouth's script, begun with `script` if it was not
+// playing. Carry set while it plays.
+static uint32_t mouth(GiantSpider* s, uint16_t script) {
+  set_c(s->c, false);
+  spent(s, GIANT_SPIDER_RUN_A552);
+  if (took(s, field(s, DP_SCRIPT) == 0)) {
+    PORT_COVER(giant_spider_script_begins);
+    set_field(s, DP_SCRIPT, script);
+    set_field(s, DP_SCRIPT_LEFT, 0);
+    spent(s, GIANT_SPIDER_RUN_A579);
+  }
+  const uint16_t left = dec_field(s, DP_SCRIPT_LEFT);
+  spent(s, GIANT_SPIDER_RUN_A557);
+  if (took(s, !negative(left))) {
+    set_c(s->c, true);
+    spent(s, GIANT_SPIDER_RUN_A573);
+    return rts(s);
+  }
+  const uint16_t at = field(s, DP_SCRIPT);
+  const uint16_t pictures = data(s, at);
+  spent(s, GIANT_SPIDER_RUN_A55B);
+  if (took(s, pictures == 0)) {
+    PORT_COVER(giant_spider_script_ends);
+    set_field(s, DP_SCRIPT, 0);
+    set_c(s->c, false);
+    spent(s, GIANT_SPIDER_RUN_A575);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_script_plays);
+  set_record(s, field(s, DP_PART), REC_PICTURES, pictures);
+  set_field(s, DP_SCRIPT_LEFT, data(s, (uint16_t)(at + 2)));
+  set_field(s, DP_SCRIPT, plus(s, at, 0x0004));
+  set_c(s->c, true);
+  spent(s, GIANT_SPIDER_RUN_A561);
+  return rts(s);
+}
+
+// `$83:AB3F`: its mouth's script, if there is room for spiders.
+static uint32_t to_spiders(GiantSpider* s) {
+  const bool full = at_least(s, data(s, W_RECORDS), 0x000f);
+  spent(s, GIANT_SPIDER_RUN_AB3F);
+  if (took(s, full)) {
+    PORT_COVER(giant_spider_no_spiders);
+    spent(s, GIANT_SPIDER_RUN_AB57);
+    return rts(s);
+  }
+  set_field(s, DP_PICTURE_TICKS, 0x0004);
+  set_field(s, DP_STATE, 0xab58);
+  spent(s, GIANT_SPIDER_RUN_AB47);
+  jsr(s, 0xab54, 0xa552);
+  return mouth(s, T_MOUTH_SCRIPT);
+}
+
+static uint32_t spiders_place(GiantSpider* s) {
+  place_about(s, T_SPIDERS_AT, field(s, DP_COUNT));
+  spent(s, GIANT_SPIDER_RUN_AB76);
+  return stop_nz(s, 0xab88, field(s, DP_AT_Y));
+}
+
+// `$83:AB58`: the script plays; at its end two small spiders, one on level
+// 36, about it.
+static uint32_t spiders(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AB58);
+  jsr(s, 0xab58, 0xa552);
+  return mouth(s, s->c->a);
+}
+
+static uint32_t mouth_back(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AB5B);
+  if (carry(s)) {
+    spent(s, GIANT_SPIDER_RUN_AB5D);
+    return rts(s);
+  }
+  took(s, true);
+  const bool full = at_least(s, data(s, W_RECORDS), 0x000f);
+  spent(s, GIANT_SPIDER_RUN_AB5E);
+  if (took(s, full)) {
+    PORT_COVER(giant_spider_spiders_no_room);
+    spent(s, GIANT_SPIDER_RUN_ABA2);
+    return to_waiting(s);
+  }
+  uint16_t count = 0x0004;
+  const uint16_t level = data(s, W_LEVEL);
+  at_least(s, level, LEVEL_36);
+  spent(s, GIANT_SPIDER_RUN_AB66);
+  if (!took(s, level != LEVEL_36)) {
+    PORT_COVER(giant_spider_spiders_36);  // one, not two
+    count = 0;
+    spent(s, GIANT_SPIDER_RUN_AB71);
+  }
+  set_field(s, DP_COUNT, count);
+  spent(s, GIANT_SPIDER_RUN_AB74);
+  return spiders_place(s);
+}
+
+static uint32_t spiders_room(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AB8C);
+  if (took(s, carry(s))) {
+    PORT_COVER(giant_spider_spider_no_room);
+    return AT(0xab98);
+  }
+  PORT_COVER(giant_spider_spider);
+  spent(s, GIANT_SPIDER_RUN_AB8E);
+  return stop_ay(s, 0xab94, 0xb277, GIANT_SPIDER_BANK);
+}
+
+static uint32_t spiders_begun(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_AB98);
+  if (took(s, count_down(s, 0x0004))) return spiders_place(s);
+  spent(s, GIANT_SPIDER_RUN_ABA2);
+  return to_waiting(s);
+}
+
+// `$83:ABDB`: webs at the nearest player within 190: three, the first now,
+// each the next way round of eight from the way the player was, for as
+// many frames as the player was far, over eight.
+static uint32_t to_webs(GiantSpider* s) {
+  spent(s, GIANT_SPIDER_RUN_ABDB);
+  jsr(s, 0xabe2, 0xa87b);
+  return nearest(s, 0x00be, field(s, DP_X), field(s, DP_Y));
+}
+
+static uint32_t web_made_now(GiantSpider* s);
+
+static uint32_t webs_aimed(GiantSpider* s) {
+  const uint16_t way = s->c->a, gap = s->c->y;
+  at_least(s, way, 0);
+  spent(s, GIANT_SPIDER_RUN_ABE5);
+  if (took(s, way == 0)) {
+    PORT_COVER(giant_spider_no_webs);
+    spent(s, GIANT_SPIDER_RUN_AC12);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_webs);
+  set_field(s, DP_AT_Y, (uint16_t)(((way - 2) & 0x0007u) + 1));
+  set_field(s, DP_AT_X, tiles(s, gap));
+  spent(s, GIANT_SPIDER_RUN_ABEA);
+  jsr(s, 0xabf8, 0xa79d);
+  return web_made_now(s);
+}
+
+static uint32_t webs_begun(GiantSpider* s) {
+  set_record(s, field(s, DP_RECORD), REC_PICTURES, 0xf673);
+  set_field(s, DP_WEBBING, 0x0010);
+  set_field(s, DP_PICTURE_TICKS, 0x0004);
+  set_field(s, DP_STATE, 0xac13);
+  spent(s, GIANT_SPIDER_RUN_ABFB);
+  spent(s, GIANT_SPIDER_RUN_AC12);
+  return rts(s);
+}
+
+// `$83:AC13`: webbing, a web every eighth frame.
+static uint32_t webbing(GiantSpider* s) {
+  const uint16_t left = (uint16_t)(field(s, DP_WEBBING) - 1);
+  set_field(s, DP_WEBBING, left);
+  spent(s, GIANT_SPIDER_RUN_AC13);
+  if (took(s, negative(left))) {
+    PORT_COVER(giant_spider_webs_done);
+    set_record(s, field(s, DP_RECORD), REC_PICTURES, 0xf684);
+    spent(s, GIANT_SPIDER_RUN_AC2B);
+    return to_waiting(s);
+  }
+  spent(s, GIANT_SPIDER_RUN_AC1A);
+  if (took(s, (left & 0x0007u) != 0)) {
+    spent(s, GIANT_SPIDER_RUN_AC2A);
+    return rts(s);
+  }
+  PORT_COVER(giant_spider_webs_again);
+  set_field(s, DP_AT_Y, (uint16_t)((field(s, DP_AT_Y) + 1) & 0x0007u));
+  spent(s, GIANT_SPIDER_RUN_AC1F);
+  jsr(s, 0xac27, 0xa79d);
+  return web_made_now(s);
+}
+
+// `$83:A79D`: a web, if fewer than three are out and a place is free.
+static uint32_t web_made_now(GiantSpider* s) {
+  const bool full = at_least(s, field(s, DP_WEBS), 0x0003);
+  spent(s, GIANT_SPIDER_RUN_A79D);
+  if (took(s, full)) {
+    PORT_COVER(giant_spider_webs_full);
+    spent(s, GIANT_SPIDER_RUN_A7B6);
+    return rts(s);
+  }
+  uint16_t at = 0x0010;
+  spent(s, GIANT_SPIDER_RUN_A7A4);
+  for (;;) {
+    const uint16_t record = field(s, (uint16_t)(DP_WEB + at));
+    at_least(s, record, GIANT_SPIDER_WEB_NONE);
+    spent(s, GIANT_SPIDER_RUN_A7A7);
+    if (took(s, record == GIANT_SPIDER_WEB_NONE)) break;
+    at = less(s, at, 0x0008);
+    spent(s, GIANT_SPIDER_RUN_A7AE);
+    if (negative(at)) {
+      PORT_COVER(giant_spider_webs_none_free);
+      spent(s, GIANT_SPIDER_RUN_A7B6);
+      return rts(s);
+    }
+    took(s, true);
+  }
+  PORT_COVER(giant_spider_web);
+  const uint16_t out = (uint16_t)(field(s, DP_WEBS) + 1);
+  set_field(s, DP_WEBS, out);
+  push16(s->w, s->c, at);
+  spent(s, GIANT_SPIDER_RUN_A7B7);
+  return stop_nz(s, 0xa7ba, out);
+}
+
+// Its record, in A: at its place, its way's picture and steps, as a thing
+// that hits (collide id 9).
+static uint32_t web_made(GiantSpider* s) {
+  const uint16_t record = s->c->a;
+  const uint16_t at = pull16(s->w, s->c);
+  set_field(s, (uint16_t)(DP_WEB + at), record);
+  push16(s->w, s->c, record);
+  set_field(s, (uint16_t)(DP_WEB_LEFT + at), field(s, DP_AT_X));
+  const uint16_t way = twice(s, twice(s, twice(s, field(s, DP_AT_Y))));
+  set_field(s, (uint16_t)(DP_WEB_DX + at), data(s, (uint16_t)(T_WEB_WAY + way)));
+  set_field(s, (uint16_t)(DP_WEB_DY + at), data(s, (uint16_t)(T_WEB_WAY + 2 + way)));
+  set_field(s, DP_SCRATCH, data(s, (uint16_t)(T_WEB_WAY + 4 + way)));
+  set_field(s, DP_SCRATCH2, data(s, (uint16_t)(T_WEB_WAY + 6 + way)));
+  pull16(s->w, s->c);
+  set_record(s, record, REC_X, field(s, DP_X));
+  set_record(s, record, REC_X_FRACTION, 0);
+  set_record(s, record, REC_Y, field(s, DP_Y));
+  set_record(s, record, REC_PICTURES, field(s, DP_SCRATCH));
+  set_record(s, record, REC_PICTURES_BANK, 0x0090);
+  set_record(s, record, REC_COLLIDE_ID, 0x0009);
+  set_record(s, record, REC_BORN, data(s, W_FRAME));
+  set_record(s, record, REC_FLAGS,
+             (uint16_t)(field(s, DP_SCRATCH2) | 0x0008u |
+                        record_word(s, record, REC_FLAGS)));
+  spent(s, GIANT_SPIDER_RUN_A7BE);
+  return rts(s);
+}
+
+// --- Where each stretch, and each return, goes on -------------------------------------
 
 static uint32_t block(GiantSpider* s, uint32_t pc) {
-  PortCpu* c = s->c;
-  switch (pc) {
-    // --- It rises -----------------------------------------------------------
-    case AT(0xad36):
-      PORT_COVER(giant_spider_wakes);
-      set_c(c, false);
-      lda(s, data(s, W_LOAD));
-      adc(s, 0x0028);
-      set_data(s, W_LOAD, c->a);
-      ran(s, GIANT_SPIDER_RUN_AD36);
-      return jsr(s, 0xad40, 0xaca5);
-
-    // `$83:ACA5`: its colours, its tiles, and where it is.
-    case AT(0xaca5):
-      names(s, 0xfafc, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_ACA5);
-      return stop(AT(0xacab));
-    case AT(0xacaf):
-      names(s, 0xfafc, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_ACAF);
-      return stop(AT(0xacb5));
-    case AT(0xacb9):
-      set_data(s, W_ONE_SRC, 0xa800);
-      set_data(s, W_ONE_BANK, 0x0092);
-      set_data(s, W_ONE_BYTES, 0x2800);
-      set_data(s, W_ONE_VRAM, 0x5000);
-      names(s, 0x8259, 0x0082);
-      ran(s, GIANT_SPIDER_RUN_ACB9);
-      return stop(AT(0xacd7));
-    case AT(0xacdb):
-      lda(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_ACDB);
-      return stop(AT(0xacde));
-    case AT(0xace2):
-      lda(s, data(s, W_ONE_BYTES));
-      ran(s, GIANT_SPIDER_RUN_ACE2);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_tiles_wait);
-        taken(s);
-        return AT(0xacdb);
-      }
-      PORT_COVER(giant_spider_tiles_sent);
-      set_data(s, W_PLANE_AT_X, 0x003c);
-      set_data(s, W_PLANE_AT_Y, 0x005a);
-      set_field(s, DP_X, field(s, DP_AT_X));
-      set_field(s, DP_Y, field(s, DP_AT_Y));
-      set_field(s, DP_COUNT, 0);
-      set_field(s, DP_FACING, 0);
-      set_field(s, DP_BROKEN, 0);
-      set_field(s, DP_HIT, 0);
-      set_field(s, DP_FLASH, 0);
-      set_field(s, DP_PICTURE_LEFT, 0);
-      set_field(s, DP_PLAYS, 0);
-      set_field(s, DP_SCRIPT, 0);
-      set_field(s, DP_PICTURE_TICKS, 0x0002);
-      lda(s, 0x0008);
-      set_field(s, DP_LIVES, c->a);
-      ran(s, GIANT_SPIDER_RUN_ACE7);
+  switch (pc & 0xffffu) {
+    case 0xad36: return woken(s);
+    case 0xaca5: return colours(s);
+    case 0xacaf: return coloured(s);
+    case 0xacb9: return sprite_coloured(s);
+    case 0xacdb: return tiles_wait(s);
+    case 0xace2: return tiles_waited(s);
+    case 0xad43: return record_ask(s);
+    case 0xaf03: return record_made(s);
+    case 0xaf42: return record_handled(s);
+    case 0xada8: return looked(s);
+    case 0xaf43: return calls_out(s);
+    case 0xaf52: return called_out(s);
+    case 0xadb3: return blink_heard(s);
+    case 0xadcd: return blinked(s);
+    case 0xadd6: return cry_heard(s);
+    case 0xaddd: return rise_played(s);
+    case 0xade4: return cry2_heard(s);
+    case 0xadeb: return rise2_played(s);
+    case 0xa51a: return scroll(s);
+    case 0xae00: return risen(s);
+    case 0xa436: return picture_up(s);
+    case 0xa447: return picture_flip_up(s);
+    case 0xa477:
+      spent(s, GIANT_SPIDER_RUN_A477);
       return rts(s);
-
-    // `$83:AD98`: its record, blinking until a player is near.
-    case AT(0xad43):
-      ran(s, GIANT_SPIDER_RUN_AD43);
-      return jsr(s, 0xad43, 0xad98);
-    case AT(0xad98):
-      ran(s, GIANT_SPIDER_RUN_AD98);
-      return jsr(s, 0xad98, 0xaeff);
-    case AT(0xaeff):
-      return stop(AT(0xaeff));
-    case AT(0xaf03): {
-      PORT_COVER(giant_spider_record_made);
-      set_field(s, DP_RECORD, c->a);
-      ldx(s, c->a);
-      const uint16_t x = c->x;
-      set_data(s, (uint16_t)(x + REC_X), field(s, DP_AT_X));
-      set_data(s, (uint16_t)(x + REC_X_FRACTION), 0);
-      set_data(s, (uint16_t)(x + REC_Y), field(s, DP_AT_Y));
-      set_data(s, (uint16_t)(x + REC_PICTURES_BANK), 0x008f);
-      set_data(s, (uint16_t)(x + REC_PICTURES), 0xf9e8);
-      set_data(s, (uint16_t)(x + REC_COLLIDE_ID), 0x0003);
-      set_data(s, (uint16_t)(x + REC_BORN), data(s, W_FRAME));
-      set_data(s, (uint16_t)(x + REC_PALETTE), 0x00c0);
-      lda(s, (uint16_t)(0x8008u | data(s, (uint16_t)(x + REC_FLAGS))));
-      set_data(s, (uint16_t)(x + REC_FLAGS), c->a);
-      lda(s, 0);
-      ldy(s, 0);  // `TAY`
-      ran(s, GIANT_SPIDER_RUN_AF03);
-      return stop(AT(0xaf3e));
-    }
-    case AT(0xaf42):
-      ran(s, GIANT_SPIDER_RUN_AF42);
+    case 0xae06: return rise_turns(s);
+    case 0xae12: return turn_heard(s);
+    case 0xae2d: return turned(s);
+    case 0xae32: return rise_mosaic(s);
+    case 0xae4f: return mosaic_asked(s, true);
+    case 0xaeb4: return mosaic_asked(s, false);
+    case 0xae5f: return mosaic_waited(s, true);
+    case 0xaec4: return mosaic_waited(s, false);
+    case 0xae81: return puff_room(s, true);
+    case 0xaee6: return puff_room(s, false);
+    case 0xae8d: return puff_begun(s, true);
+    case 0xaef2: return puff_begun(s, false);
+    case 0xae92: return unflashed(s);
+    case 0xae98: return flashed(s);
+    case 0xae9e: return record_freed(s);
+    case 0xad46: return parts_begin(s);
+    case 0xac3f: return part_made(s);
+    case 0xad28: return parts_waited(s);
+    case 0xad32: return handled(s);
+    case 0xaadc: return waiting(s);
+    case 0xad4c: return frame(s);
+    case 0xad4f: return picture_flashed(s);
+    case 0xad59: return state_done(s);
+    case 0xad60: return frame_woke(s);
+    case 0xa580: return plays_or_life(s);
+    case 0xa5ab: return plays_begin(s);
+    case 0xa5c9: return life_lost(s);
+    case 0xa612: return life_coloured(s);
+    case 0xa5d5: return life_part_gone(s);
+    case 0xa5dd: return life_last_gone(s);
+    case 0xad66: return webs(s);
+    case 0xa685: return webs_on(s);
+    case 0xaa89: return box_told(s);
+    case 0xaab1: return web_told(s);
+    case 0xa6bf:
+      spent(s, GIANT_SPIDER_RUN_A6BF);
+      spent(s, GIANT_SPIDER_RUN_A6EC);
       return rts(s);
-    case AT(0xad9b):
-      set_field(s, DP_COUNT, 0);
-      ran(s, GIANT_SPIDER_RUN_AD9B);
-      return AT(0xad9d);
-    case AT(0xad9d):
-      lda(s, 0x0041);
-      ldx(s, field(s, DP_X));
-      ldy(s, field(s, DP_Y));
-      ran(s, GIANT_SPIDER_RUN_AD9D);
-      return stop(AT(0xada4));
-    case AT(0xada8):
-      ldx(s, c->a);
-      ran(s, GIANT_SPIDER_RUN_ADA8);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_seen);
-        taken(s);
-        return AT(0xadcf);
-      }
-      lda(s, field(s, DP_COUNT));
-      dec_a(s);
-      ran(s, GIANT_SPIDER_RUN_ADAB);
-      if (!minus(s)) {
-        PORT_COVER(giant_spider_blinks);
-        taken(s);
-        return AT(0xadb6);
-      }
-      PORT_COVER(giant_spider_blink_heard);
-      ran(s, GIANT_SPIDER_RUN_ADB0);
-      return jsr(s, 0xadb0, 0xaf43);
-
-    // `$83:AF43`: a sound, only while `$1F52` is 3.
-    case AT(0xaf43):
-      lda(s, data(s, W_SOUNDS));
-      cmp(s, 0x0003);
-      ran(s, GIANT_SPIDER_RUN_AF43);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_quiet);
-        taken(s);
-        return AT(0xaf52);
-      }
-      PORT_COVER(giant_spider_heard);
-      lda(s, 0x0027);
-      ran(s, GIANT_SPIDER_RUN_AF4B);
-      return stop(AT(0xaf4e));
-    case AT(0xaf52):
-      ran(s, GIANT_SPIDER_RUN_AF52);
+    case 0xa71c: return tile_read(s);
+    case 0xa73b: return tile_put(s);
+    case 0xa752: return web_freed(s);
+    case 0xad69: return webs_done(s);
+    case 0xad78: return webs_waited(s);
+    case 0xad7a: return dead(s);
+    case 0xad85: return paid(s);
+    case 0xb116: return part_freed(s);
+    case 0xaf6e: return death_room(s, 0);
+    case 0xaff8: return death_room(s, 1);
+    case 0xb02d: return death_room(s, 2);
+    case 0xaf7a: return flash_on(s, false);
+    case 0xaf84: return flash_wait(s, false);
+    case 0xaf95: return flash_wait(s, true);
+    case 0xaf8b: return flash_off(s, false);
+    case 0xb004: return flash_off(s, true);
+    case 0xaf9c: return death_unflash_waited(s);
+    case 0xafbc: return death_coarser_asked(s);
+    case 0xafcc: return death_coarser_waited(s);
+    case 0xafdd: return death_flashed2(s);
+    case 0xb00e: return death_steps(s);
+    case 0xb039: return spider_begun(s);
+    case 0xb04a: return death_waited(s);
+    case 0xb061: return sparkle_waited(s);
+    case 0xb06b: return sparkle_begun(s);
+    case 0xb07e: return after_waited(s);
+    case 0xb08a: return after_begun(s);
+    case 0xb097: return blanked(s);
+    case 0xb131: return tile_looked(s);
+    case 0xb13c: return tile_set(s);
+    case 0xb0ab: return mosaic_ended(s);
+    case 0xa537: return picture_put(s);
+    case 0xa511: return picture_back(s);
+    case 0xa53a: return flash(s);
+    case 0xa4de: return flash_parts(s);
+    case 0xa4c4: return flash_coloured(s);
+    case 0xa4f0:
+      spent(s, GIANT_SPIDER_RUN_A4F0);
       return rts(s);
-
-    case AT(0xadb3):
-      lda(s, 0x002c);
-      ran(s, GIANT_SPIDER_RUN_ADB3);
-      return AT(0xadb6);
-    case AT(0xadb6):
-      set_field(s, DP_COUNT, c->a);
-      and_(s, 0x0008);
-      lsr_a(s);
-      lsr_a(s);
-      ldx(s, c->a);
-      ldy(s, field(s, DP_RECORD));
-      lda(s, data(s, (uint16_t)(T_BLINK + c->x)));
-      set_data(s, (uint16_t)(c->y + REC_PICTURES), c->a);
-      lda(s, 0x0005);
-      ran(s, GIANT_SPIDER_RUN_ADB6);
-      return stop(AT(0xadc9));
-    case AT(0xadcd):
-      ran(s, GIANT_SPIDER_RUN_ADCD);
-      taken(s);
-      return AT(0xad9d);
-
-    // A player near: its cries, and it is put up on its layer.
-    case AT(0xadcf):
-      lda(s, 0x0005);
-      ran(s, GIANT_SPIDER_RUN_ADCF);
-      return stop(AT(0xadd2));
-    case AT(0xadd6):
-      lda(s, 0xb65a);
-      ran(s, GIANT_SPIDER_RUN_ADD6);
-      return stop(AT(0xadd9));
-    case AT(0xaddd):
-      lda(s, 0x0023);
-      ran(s, GIANT_SPIDER_RUN_ADDD);
-      return stop(AT(0xade0));
-    case AT(0xade4):
-      lda(s, 0xb678);
-      ran(s, GIANT_SPIDER_RUN_ADE4);
-      return stop(AT(0xade7));
-    case AT(0xadeb):
-      lda(s, field(s, DP_X));
-      sub(s, 0x0011);
-      set_data(s, W_PLANE_X, c->a);
-      lda(s, field(s, DP_Y));
-      sub(s, 0x0012);
-      set_data(s, W_PLANE_Y, c->a);
-      ran(s, GIANT_SPIDER_RUN_ADEB);
-      return jsr(s, 0xadfd, 0xa51a);
-
-    // `$83:A51A`: the layer's scroll, from where it is and is drawn.
-    case AT(0xa51a):
-      lda(s, data(s, W_PLANE_DX));
-      add(s, data(s, W_PLANE_X));
-      sub(s, data(s, W_PLANE_AT_X));
-      set_data(s, W_PLANE_SCROLL_X, c->a);
-      lda(s, data(s, W_PLANE_DY));
-      add(s, data(s, W_PLANE_Y));
-      sub(s, data(s, W_PLANE_AT_Y));
-      set_data(s, W_PLANE_SCROLL_Y, c->a);
-      ran(s, GIANT_SPIDER_RUN_A51A);
+    case 0xa53d: return flash_done(s);
+    case 0xa540: return picture_flash_done(s);
+    case 0xaafc: return going(s);
+    case 0xa881: return bearing_found(s);
+    case 0xab06: return way_ahead(s);
+    case 0xa913: return probe_ground(s);
+    case 0xa924: return ground(s);
+    case 0xa96f:
+      spent(s, GIANT_SPIDER_RUN_A96F);
       return rts(s);
-
-    case AT(0xae00):
-      lda(s, 0x0004);
-      ran(s, GIANT_SPIDER_RUN_AE00);
-      return jsr(s, 0xae03, 0xa448);
-
-    // `$83:A448`: picture A on its layer, mirrored when `$50` is negative.
-    case AT(0xa448): {
-      asl_a(s);
-      asl_a(s);
-      ldx(s, c->a);
-      const uint16_t x = c->x;
-      lda(s, data(s, (uint16_t)(T_FIGURES + x)));
-      set_data(s, W_FIGURE, c->a);
-      lda(s, data(s, (uint16_t)(T_FIGURES + 2 + x)));
-      set_data(s, W_FIGURE_BANK, c->a);
-      lda(s, data(s, (uint16_t)(T_FIGURE_AT + x)));
-      bit_field(s, DP_FACING);
-      ran(s, GIANT_SPIDER_RUN_A448);
-      if (!minus(s)) {
-        taken(s);
-      } else {
-        PORT_COVER(giant_spider_picture_mirrored);
-        eor(s, 0xffff);
-        inc_a(s);
-        ran(s, GIANT_SPIDER_RUN_A45E);
-      }
-      set_data(s, W_PLANE_DX, c->a);
-      lda(s, data(s, (uint16_t)(T_FIGURE_AT + 2 + x)));
-      set_data(s, W_PLANE_DY, c->a);
-      lda(s, field(s, DP_FACING));
-      ran(s, GIANT_SPIDER_RUN_A462);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_picture_flips);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_A474);
-        return jsr(s, 0xa474, 0xa437);
-      }
-      PORT_COVER(giant_spider_picture_shown);
-      ran(s, GIANT_SPIDER_RUN_A46F);
-      return jsr(s, 0xa46f, 0xa426);
-    }
-    case AT(0xa426):
-    case AT(0xa437):
-      lda(s, 0x0050);
-      set_data(s, W_PLANE_AT_X, c->a);
-      lda(s, 0x0050);
-      set_data(s, W_PLANE_AT_Y, c->a);
-      ran(s, pc == AT(0xa426) ? GIANT_SPIDER_RUN_A426 : GIANT_SPIDER_RUN_A437);
-      return stop(pc == AT(0xa426) ? AT(0xa432) : AT(0xa443));
-    case AT(0xa436):
-      ran(s, GIANT_SPIDER_RUN_A436);
+    case 0xab1d: return probed(s);
+    case 0xab3f: return to_spiders(s);
+    case 0xab57:
+      spent(s, GIANT_SPIDER_RUN_AB57);
       return rts(s);
-    case AT(0xa472):
-      ran(s, GIANT_SPIDER_RUN_A472);
-      taken(s);
-      return AT(0xa477);
-    case AT(0xa447):
-      ran(s, GIANT_SPIDER_RUN_A447);
+    case 0xab58: return spiders(s);
+    case 0xab5b: return mouth_back(s);
+    case 0xab8c: return spiders_room(s);
+    case 0xab98: return spiders_begun(s);
+    case 0xabdb: return to_webs(s);
+    case 0xabe5: return webs_aimed(s);
+    case 0xabfb: return webs_begun(s);
+    case 0xac13: return webbing(s);
+    case 0xac2a:
+      spent(s, GIANT_SPIDER_RUN_AC2A);
       return rts(s);
-    case AT(0xa477):
-      ran(s, GIANT_SPIDER_RUN_A477);
-      return rts(s);
-
-    // Two pictures by turns, twelve ticks each, with its cry.
-    case AT(0xae06):
-      lda(s, 0x0002);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AE06);
-      return AT(0xae0b);
-    case AT(0xae0b):
-      lda(s, 0x0023);
-      ran(s, GIANT_SPIDER_RUN_AE0B);
-      return stop(AT(0xae0e));
-    case AT(0xae12):
-      lda(s, field(s, DP_COUNT));
-      dec_a(s);
-      ran(s, GIANT_SPIDER_RUN_AE12);
-      if (minus(s)) {
-        taken(s);
-        return AT(0xae2f);
-      }
-      PORT_COVER(giant_spider_rise_turn);
-      set_field(s, DP_COUNT, c->a);
-      and_(s, 0x0001);
-      asl_a(s);
-      ldx(s, c->a);
-      ldy(s, field(s, DP_RECORD));
-      lda(s, data(s, (uint16_t)(T_RISE + c->x)));
-      set_data(s, (uint16_t)(c->y + REC_PICTURES), c->a);
-      lda(s, 0x000c);
-      ran(s, GIANT_SPIDER_RUN_AE17);
-      return stop(AT(0xae29));
-    case AT(0xae2d):
-      ran(s, GIANT_SPIDER_RUN_AE2D);
-      taken(s);
-      return AT(0xae12);
-    case AT(0xae2f):
-      ran(s, GIANT_SPIDER_RUN_AE2F);
-      return jsr(s, 0xae2f, 0xaf43);
-
-    // Coarser, a step every five ticks, with puffs.
-    case AT(0xae32):
-      lda(s, 0);
-      set_w7e(s, W7E_MOSAIC, c->a);
-      lda(s, 0x000f);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AE32);
-      return AT(0xae3e);
-    case AT(0xae3e):
-    case AT(0xaea3): {
-      const bool coarser = pc == AT(0xae3e);
-      lda(s, field(s, DP_COUNT));
-      dec_a(s);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE3E : GIANT_SPIDER_RUN_AEA3);
-      if (minus(s)) {
-        taken(s);
-        return coarser ? AT(0xae8f) : AT(0xaef4);
-      }
-      set_field(s, DP_COUNT, c->a);
-      names(s, 0xb0ec, GIANT_SPIDER_BANK);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE43 : GIANT_SPIDER_RUN_AEA8);
-      return stop(coarser ? AT(0xae4b) : AT(0xaeb0));
-    }
-    case AT(0xae4f):
-    case AT(0xaeb4): {
-      const bool coarser = pc == AT(0xae4f);
-      lda(s, (uint16_t)(w7e(s, W7E_MOSAIC) + (coarser ? 1 : -1)));
-      set_w7e(s, W7E_MOSAIC, c->a);
-      lda(s, 0x0005);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE4F : GIANT_SPIDER_RUN_AEB4);
-      return stop(coarser ? AT(0xae5b) : AT(0xaec0));
-    }
-    case AT(0xae5f):
-    case AT(0xaec4): {
-      const bool coarser = pc == AT(0xae5f);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE5F : GIANT_SPIDER_RUN_AEC4);
-      draw(s, coarser ? 0xae5f : 0xaec4);
-      cmp(s, coarser ? 0x00c8 : 0x00a0);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE63 : GIANT_SPIDER_RUN_AEC8);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_rise_no_puff);
-        taken(s);
-        return coarser ? AT(0xae3e) : AT(0xaea3);
-      }
-      PORT_COVER(giant_spider_rise_puff);
-      lda(s, field(s, DP_COUNT));
-      asl_a(s);
-      asl_a(s);
-      ldx(s, c->a);
-      place_about(s, T_PUFFS_AT, c->x);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE68 : GIANT_SPIDER_RUN_AECD);
-      return stop(coarser ? AT(0xae7d) : AT(0xaee2));
-    }
-    case AT(0xae81):
-    case AT(0xaee6): {
-      const bool coarser = pc == AT(0xae81);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE81 : GIANT_SPIDER_RUN_AEE6);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_rise_no_room);
-        taken(s);
-        return coarser ? AT(0xae8d) : AT(0xaef2);
-      }
-      names(s, 0xb1dd, GIANT_SPIDER_BANK);
-      ran(s, coarser ? GIANT_SPIDER_RUN_AE83 : GIANT_SPIDER_RUN_AEE8);
-      return stop(coarser ? AT(0xae89) : AT(0xaeee));
-    }
-    case AT(0xae8d):
-      ran(s, GIANT_SPIDER_RUN_AE8D);
-      taken(s);
-      return AT(0xae3e);
-    case AT(0xaef2):
-      ran(s, GIANT_SPIDER_RUN_AEF2);
-      taken(s);
-      return AT(0xaea3);
-
-    // Its picture shown again, its record freed, and finer.
-    case AT(0xae8f):
-      ran(s, GIANT_SPIDER_RUN_AE8F);
-      return jsr(s, 0xae8f, 0xa537);
-    case AT(0xae92):
-      lda(s, 0);
-      ran(s, GIANT_SPIDER_RUN_AE92);
-      return jsr(s, 0xae95, 0xa448);
-    case AT(0xae98):
-      lda(s, field(s, DP_RECORD));
-      ran(s, GIANT_SPIDER_RUN_AE98);
-      return stop(AT(0xae9a));
-    case AT(0xae9e):
-      lda(s, 0x000f);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AE9E);
-      return AT(0xaea3);
-    case AT(0xaef4):
-      set_field(s, DP_COUNT, 0);
-      ran(s, GIANT_SPIDER_RUN_AEF4);
-      return rts(s);
-
-    // --- `$83:AD16`: its six parts, its health and its handler --------------
-    case AT(0xad46):
-      ran(s, GIANT_SPIDER_RUN_AD46);
-      return jsr(s, 0xad46, 0xad16);
-    case AT(0xad16):
-      ran(s, GIANT_SPIDER_RUN_AD16);
-      return jsr(s, 0xad16, 0xa661);
-    case AT(0xa661):
-      ldx(s, 0x0010);
-      ldy(s, GIANT_SPIDER_WEB_NONE);
-      ran(s, GIANT_SPIDER_RUN_A661);
-      for (;;) {
-        set_field(s, (uint16_t)(DP_WEB + c->x), c->y);
-        lda(s, c->x);
-        sub(s, 0x0008);
-        ldx(s, c->a);
-        ran(s, GIANT_SPIDER_RUN_A669);
-        if (minus(s)) break;
-        taken(s);
-      }
-      ran(s, GIANT_SPIDER_RUN_A673);
-      return rts(s);
-    case AT(0xad19):
-      ran(s, GIANT_SPIDER_RUN_AD19);
-      return jsr(s, 0xad19, 0xac36);
-    case AT(0xac36):
-      lda(s, 0x000a);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AC36);
-      return AT(0xac3b);
-    case AT(0xac3b):
-      return stop(AT(0xac3b));
-    case AT(0xac3f): {
-      ldx(s, field(s, DP_COUNT));
-      set_field(s, (uint16_t)(DP_RECORD + c->x), c->a);
-      ldx(s, c->a);
-      const uint16_t x = c->x;
-      lda(s, field(s, DP_COUNT));
-      asl_a(s);
-      ldy(s, c->a);
-      const uint16_t y = c->y;
-      lda(s, field(s, DP_X));
-      add(s, data(s, (uint16_t)(T_PART_AT + y)));
-      set_data(s, (uint16_t)(x + REC_X), c->a);
-      set_data(s, (uint16_t)(x + REC_X_FRACTION), 0);
-      lda(s, field(s, DP_Y));
-      add(s, data(s, (uint16_t)(T_PART_AT + 2 + y)));
-      set_data(s, (uint16_t)(x + REC_Y), c->a);
-      lda(s, data(s, (uint16_t)(T_PART_PICTURES + y)));
-      set_data(s, (uint16_t)(x + REC_PICTURES), c->a);
-      lda(s, 0x008f);
-      set_data(s, (uint16_t)(x + REC_PICTURES_BANK), c->a);
-      lda(s, 0x0003);
-      set_data(s, (uint16_t)(x + REC_COLLIDE_ID), c->a);
-      lda(s, data(s, W_FRAME));
-      set_data(s, (uint16_t)(x + REC_BORN), c->a);
-      lda(s, 0x0c00);
-      set_data(s, (uint16_t)(x + REC_PALETTE), c->a);
-      lda(s, (uint16_t)(data(s, (uint16_t)(T_PART_PICTURES + 2 + y)) |
-                        data(s, (uint16_t)(x + REC_FLAGS))));
-      set_data(s, (uint16_t)(x + REC_FLAGS), c->a);
-      lda(s, field(s, DP_COUNT));
-      dec_a(s);
-      dec_a(s);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AC3F);
-      if (!minus(s)) {
-        taken(s);
-        return stop(AT(0xac3b));
-      }
-      PORT_COVER(giant_spider_parts_made);
-      ran(s, GIANT_SPIDER_RUN_AC8C);
-      return rts(s);
-    }
-    case AT(0xad1c):
-      lda(s, 0x0014);
-      set_field(s, DP_HEALTH, c->a);
-      lda(s, 0x001e);
-      ran(s, GIANT_SPIDER_RUN_AD1C);
-      return stop(AT(0xad24));
-    case AT(0xad28):
-      names(s, 0xb13d, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_AD28);
-      return stop(AT(0xad2e));
-    case AT(0xad32):
-      ran(s, GIANT_SPIDER_RUN_AD32);
-      return rts(s);
-    case AT(0xad49):
-      ran(s, GIANT_SPIDER_RUN_AD49);
-      return jsr(s, 0xad49, 0xaad2);
-
-    // --- `$83:AAD2`: waiting, and a way chosen ------------------------------
-    case AT(0xaad2):
-      lda(s, 0x0003);
-      set_field(s, DP_PICTURE_LEFT, c->a);
-      lda(s, 0xaadc);
-      set_field(s, DP_STATE, c->a);
-      ran(s, GIANT_SPIDER_RUN_AAD2);
-      return AT(0xaadc);
-    case AT(0xaadc):
-      dec_field(s, DP_PICTURE_LEFT);
-      ran(s, GIANT_SPIDER_RUN_AADC);
-      if (minus(s)) {
-        taken(s);
-        return AT(0xaae1);
-      }
-      PORT_COVER(giant_spider_waits);
-      ran(s, GIANT_SPIDER_RUN_AAE0);
-      return rts(s);
-    case AT(0xaae1):
-      PORT_COVER(giant_spider_chooses);
-      ran(s, GIANT_SPIDER_RUN_AAE1);
-      draw(s, 0xaae1);
-      and_(s, 0x0007);
-      inc_a(s);
-      asl_a(s);
-      set_field(s, DP_WAY, c->a);
-      ran(s, GIANT_SPIDER_RUN_AAE5);
-      set_field(s, DP_STUNG, 0);
-      lda(s, 0x0002);
-      set_field(s, DP_PICTURE_TICKS, c->a);
-      lda(s, 0xaafc);
-      set_field(s, DP_STATE, c->a);
-      ran(s, GIANT_SPIDER_RUN_AAEF);
-      return rts(s);
-
-    // --- Each frame ---------------------------------------------------------
-    case AT(0xad4c):
-      ran(s, GIANT_SPIDER_RUN_AD4C);
-      return jsr(s, 0xad4c, 0xa537);
-    case AT(0xad4f): {
-      set_field(s, DP_HIT_BY, 0);
-      push16(s->w, c, 0xad58);
-      lda(s, field(s, DP_STATE));
-      dec_a(s);
-      push16(s->w, c, c->a);
-      ran(s, GIANT_SPIDER_RUN_AD4F);
-      const uint32_t state = rts(s);
-      if (state != AT(0xaadc) && state != AT(0xaafc) &&
-          state != AT(0xab58) && state != AT(0xac13))
-        s->k->lost = true;
-      return state;
-    }
-    case AT(0xad59):
-      lda(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_AD59);
-      return stop(AT(0xad5c));
-    case AT(0xad60):
-      ran(s, GIANT_SPIDER_RUN_AD60);
-      return jsr(s, 0xad60, 0xa541);
-
-    // `$83:A541`: the next of its four pictures, every `$4C` frames.
-    case AT(0xa541):
-      dec_field(s, DP_PICTURE_LEFT);
-      ran(s, GIANT_SPIDER_RUN_A541);
-      if (!minus(s)) {
-        taken(s);
-      } else {
-        PORT_COVER(giant_spider_next_picture);
-        set_field(s, DP_PICTURE_LEFT, field(s, DP_PICTURE_TICKS));
-        lda(s, field(s, DP_PICTURE));
-        inc_a(s);
-        and_(s, 0x0003);
-        set_field(s, DP_PICTURE, c->a);
-        ran(s, GIANT_SPIDER_RUN_A545);
-      }
-      ran(s, GIANT_SPIDER_RUN_A551);
-      return rts(s);
-    case AT(0xad63):
-      ran(s, GIANT_SPIDER_RUN_AD63);
-      return jsr(s, 0xad63, 0xa580);
-
-    // `$83:A580`: a part's little script, or a life gone.
-    case AT(0xa580):
-      lda(s, field(s, DP_BROKEN));
-      ran(s, GIANT_SPIDER_RUN_A580);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xa587);
-      }
-      ran(s, GIANT_SPIDER_RUN_A584);
-      return AT(0xa5c9);
-    case AT(0xa587):
-      ldx(s, field(s, DP_PLAYS));
-      ran(s, GIANT_SPIDER_RUN_A587);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xa5ab);
-      }
-      return AT(0xa58b);
-    case AT(0xa58b):
-      dec_field(s, DP_PLAYS_LEFT);
-      ran(s, GIANT_SPIDER_RUN_A58B);
-      if (!minus(s)) {
-        taken(s);
-        return AT(0xa5a7);
-      }
-      ldx(s, field(s, DP_PLAYS));
-      lda(s, data(s, field(s, DP_PLAYS_SCRIPT)));
-      ran(s, GIANT_SPIDER_RUN_A58F);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_plays_ends);
-        taken(s);
-        return AT(0xa5a8);
-      }
-      PORT_COVER(giant_spider_plays);
-      set_data(s, (uint16_t)(c->x + REC_PICTURES), c->a);
-      ldy(s, 0x0002);
-      lda(s, data(s, (uint16_t)(field(s, DP_PLAYS_SCRIPT) + 2)));
-      set_field(s, DP_PLAYS_LEFT, c->a);
-      lda(s, field(s, DP_PLAYS_SCRIPT));
-      add(s, 0x0004);
-      set_field(s, DP_PLAYS_SCRIPT, c->a);
-      ran(s, GIANT_SPIDER_RUN_A595);
-      return rts(s);
-    case AT(0xa5a7):
-      ran(s, GIANT_SPIDER_RUN_A5A7);
-      return rts(s);
-    case AT(0xa5a8):
-      set_field(s, DP_PLAYS, 0);
-      ran(s, GIANT_SPIDER_RUN_A5A8);
-      return rts(s);
-    case AT(0xa5ab): {
-      ran(s, GIANT_SPIDER_RUN_A5AB);
-      draw(s, 0xa5ab);
-      and_(s, 0x001c);
-      ldy(s, c->a);
-      ldx(s, data(s, (uint16_t)(T_PLAYS_PART + c->y)));
-      lda(s, field(s, c->x));
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(c->x + REC_PICTURES)));
-      ran(s, GIANT_SPIDER_RUN_A5AF);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_plays_gone);
-        taken(s);
-        return AT(0xa5a7);
-      }
-      PORT_COVER(giant_spider_plays_begins);
-      set_field(s, DP_PLAYS, c->x);
-      lda(s, data(s, (uint16_t)(T_PLAYS_SCRIPT + c->y)));
-      set_field(s, DP_PLAYS_SCRIPT, c->a);
-      set_field(s, DP_PLAYS_LEFT, 0);
-      ran(s, GIANT_SPIDER_RUN_A5BE);
-      taken(s);
-      return AT(0xa58b);
-    }
-
-    // A life gone: a part, its colours, and its health again.
-    case AT(0xa5c9):
-      ldx(s, field(s, DP_LIVES));
-      ran(s, GIANT_SPIDER_RUN_A5C9);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_last_life);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_A5DA);
-        return jsr(s, 0xa5da, 0xa608);
-      }
-      ran(s, GIANT_SPIDER_RUN_A5CD);
-      if (!minus(s)) {
-        PORT_COVER(giant_spider_life_lost);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_A5D2);
-        return jsr(s, 0xa5d2, 0xa5fd);
-      }
-      PORT_COVER(giant_spider_dies);
-      ran(s, GIANT_SPIDER_RUN_A5CF);
-      return AT(0xa5a7);
-    case AT(0xa5fd):
-      ldy(s, field(s, (uint16_t)(DP_PART + c->x)));
-      lda(s, 0);
-      set_data(s, (uint16_t)(c->y + REC_PICTURES), 0);
-      set_data(s, (uint16_t)(c->y + REC_PICTURES_BANK), 0);
-      names(s, 0xfb1c, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_A5FD);
-      return stop(AT(0xa60e));
-    case AT(0xa608):
-      names(s, 0xfb1c, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_A608);
-      return stop(AT(0xa60e));
-    case AT(0xa612):
-      ran(s, GIANT_SPIDER_RUN_A612);
-      return rts(s);
-    case AT(0xa5d5):
-      lda(s, 0x0014);
-      ran(s, GIANT_SPIDER_RUN_A5D5);
-      taken(s);
-      return AT(0xa5e0);
-    case AT(0xa5dd):
-      lda(s, 0x002d);
-      ran(s, GIANT_SPIDER_RUN_A5DD);
-      return AT(0xa5e0);
-    case AT(0xa5e0):
-      set_field(s, DP_HEALTH, c->a);
-      ldx(s, data(s, W_LEVEL));
-      cpx(s, LEVEL_36);
-      ran(s, GIANT_SPIDER_RUN_A5E0);
-      if (!zero(s)) {
-        taken(s);
-      } else {
-        PORT_COVER(giant_spider_life_36);
-        sub(s, 0x000a);
-        set_field(s, DP_HEALTH, c->a);
-        ran(s, GIANT_SPIDER_RUN_A5EA);
-      }
-      set_field(s, DP_BROKEN, 0);
-      lda(s, field(s, DP_LIVES));
-      dec_a(s);
-      dec_a(s);
-      set_field(s, DP_LIVES, c->a);
-      set_field(s, DP_PLAYS, 0);
-      ran(s, GIANT_SPIDER_RUN_A5F0);
-      return AT(0xa5ab);
-
-    // `$83:A674`: its three webs.
-    case AT(0xad66):
-      ran(s, GIANT_SPIDER_RUN_AD66);
-      return jsr(s, 0xad66, 0xa674);
-    case AT(0xa674):
-      ldx(s, 0x0010);
-      set_field(s, DP_COUNT, c->x);
-      ran(s, GIANT_SPIDER_RUN_A674);
-      return AT(0xa679);
-    case AT(0xa679):
-      ldx(s, field(s, DP_COUNT));
-      ldy(s, field(s, (uint16_t)(DP_WEB + c->x)));
-      cpy(s, GIANT_SPIDER_WEB_NONE);
-      ran(s, GIANT_SPIDER_RUN_A679);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xa685);
-      }
-      ran(s, GIANT_SPIDER_RUN_A682);
-      return jsr(s, 0xa682, 0xa690);
-    case AT(0xa685):
-      ran(s, GIANT_SPIDER_RUN_A685);
-      if (count_down(s, 0x0008)) {
-        taken(s);
-        return AT(0xa679);
-      }
-      ran(s, GIANT_SPIDER_RUN_A68F);
-      return rts(s);
-    case AT(0xa690):
-      ldx(s, field(s, DP_COUNT));
-      lda(s, field(s, (uint16_t)(DP_WEB_LEFT + c->x)));
-      ran(s, GIANT_SPIDER_RUN_A690);
-      if (!minus(s)) {
-        taken(s);
-        return AT(0xa6c2);
-      }
-      inc_a(s);
-      set_field(s, (uint16_t)(DP_WEB_LEFT + c->x), c->a);
-      ran(s, GIANT_SPIDER_RUN_A696);
-      if (minus(s)) {
-        taken(s);
-        return AT(0xa6a0);
-      }
-      PORT_COVER(giant_spider_web_spread);
-      ran(s, GIANT_SPIDER_RUN_A69B);
-      return AT(0xa6ed);
-
-    // Spreading: a picture and a box told, every fourth frame.
-    case AT(0xa6a0): {
-      eor(s, 0xffff);
-      inc_a(s);
-      bit_imm(s, 0x0003);
-      ran(s, GIANT_SPIDER_RUN_A6A0);
-      if (!zero(s)) {
-        ran(s, GIANT_SPIDER_RUN_A6A9);
-        return AT(0xa6ec);
-      }
-      PORT_COVER(giant_spider_web_spreads);
-      taken(s);
-      lsr_a(s);
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(T_SPREAD_PICTURES + c->x)));
-      const uint16_t web = c->y;
-      set_data(s, (uint16_t)(web + REC_PICTURES), c->a);
-      lda(s, data(s, (uint16_t)(web + REC_X)));
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(web + REC_Y)));
-      ldy(s, c->a);
-      ran(s, GIANT_SPIDER_RUN_A6AC);
-      return jsr(s, 0xa6bc, 0xaa89);
-    }
-    // `$83:AA89`: a box about X and Y, told.
-    case AT(0xaa89):
-      lda(s, c->x);
-      sub(s, 0x0018);
-      set_data(s, W_BOX, c->a);
-      add(s, 0x0030);
-      set_data(s, (uint16_t)(W_BOX + 2), c->a);
-      lda(s, c->y);
-      sub(s, 0x0018);
-      set_data(s, (uint16_t)(W_BOX + 4), c->a);
-      add(s, 0x0038);
-      set_data(s, (uint16_t)(W_BOX + 6), c->a);
-      lda(s, 0x0003);
-      set_data(s, W_BOX_KIND, c->a);
-      ran(s, GIANT_SPIDER_RUN_AA89);
-      return stop(AT(0xaaad));
-    case AT(0xaab1):
-      ran(s, GIANT_SPIDER_RUN_AAB1);
-      return rts(s);
-    case AT(0xa6bf):
-      ran(s, GIANT_SPIDER_RUN_A6BF);
-      return AT(0xa6ec);
-
-    // Flying, or landed and spreading.
-    case AT(0xa6c2): {
-      dec_a(s);
-      set_field(s, (uint16_t)(DP_WEB_LEFT + c->x), c->a);
-      ran(s, GIANT_SPIDER_RUN_A6C2);
-      const uint16_t web = c->y;
-      if (minus(s)) {
-        PORT_COVER(giant_spider_web_lands);
-        taken(s);
-        lda(s, 0xfff0);
-        set_field(s, (uint16_t)(DP_WEB_LEFT + c->x), c->a);
-        lda(s, 0xa2bd);
-        set_data(s, (uint16_t)(web + REC_PICTURES), c->a);
-        lda(s, 0x0090);
-        set_data(s, (uint16_t)(web + REC_PICTURES_BANK), c->a);
-        ran(s, GIANT_SPIDER_RUN_A6DB);
-        return AT(0xa6ec);
-      }
-      PORT_COVER(giant_spider_web_flies);
-      lda(s, data(s, (uint16_t)(web + REC_X)));
-      add(s, field(s, (uint16_t)(DP_WEB_DX + c->x)));
-      set_data(s, (uint16_t)(web + REC_X), c->a);
-      lda(s, data(s, (uint16_t)(web + REC_Y)));
-      add(s, field(s, (uint16_t)(DP_WEB_DY + c->x)));
-      set_data(s, (uint16_t)(web + REC_Y), c->a);
-      ran(s, GIANT_SPIDER_RUN_A6C7);
-      taken(s);
-      return AT(0xa6ec);
-    }
-    case AT(0xa6ec):
-      ran(s, GIANT_SPIDER_RUN_A6EC);
-      return rts(s);
-
-    // Spread: four tiles about it webbed where they can be, and freed.
-    case AT(0xa6ed): {
-      const uint16_t web = c->y;
-      lda(s, data(s, (uint16_t)(web + REC_X)));
-      lsr_a(s);
-      lsr_a(s);
-      lsr_a(s);
-      set_field(s, DP_TO_X, c->a);
-      lda(s, data(s, (uint16_t)(web + REC_Y)));
-      lsr_a(s);
-      lsr_a(s);
-      lsr_a(s);
-      set_field(s, DP_TO_Y, c->a);
-      ldx(s, 0x0018);
-      set_field(s, DP_TEMP, c->x);
-      ran(s, GIANT_SPIDER_RUN_A6ED);
-      return AT(0xa702);
-    }
-    case AT(0xa702):
-      ldx(s, field(s, DP_TEMP));
-      lda(s, field(s, DP_TO_X));
-      add(s, data(s, (uint16_t)(T_WEB_TILES + c->x)));
-      set_field(s, DP_TO_X, c->a);
-      lda(s, field(s, DP_TO_Y));
-      add(s, data(s, (uint16_t)(T_WEB_TILES + 2 + c->x)));
-      set_field(s, DP_TO_Y, c->a);
-      ldx(s, field(s, DP_TO_X));
-      ldy(s, field(s, DP_TO_Y));
-      ran(s, GIANT_SPIDER_RUN_A702);
-      return stop(AT(0xa718));
-    case AT(0xa71c):
-      bit_imm(s, 0x1000);
-      ran(s, GIANT_SPIDER_RUN_A71C);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_tile_bare);
-        taken(s);
-        return AT(0xa73b);
-      }
-      PORT_COVER(giant_spider_tile_webbed);
-      lda(s, field(s, DP_TEMP));
-      ldx(s, data(s, W_LEVEL));
-      cpx(s, LEVEL_36);
-      ran(s, GIANT_SPIDER_RUN_A721);
-      if (zero(s)) {
-        taken(s);
-      } else {
-        add(s, 0x0020);
-        ran(s, GIANT_SPIDER_RUN_A72B);
-      }
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(T_WEB_TILE + c->x)));
-      ldx(s, field(s, DP_TO_X));
-      ldy(s, field(s, DP_TO_Y));
-      ran(s, GIANT_SPIDER_RUN_A72F);
-      return stop(AT(0xa737));
-    case AT(0xa73b):
-      lda(s, field(s, DP_TEMP));
-      sub(s, 0x0008);
-      set_field(s, DP_TEMP, c->a);
-      ran(s, GIANT_SPIDER_RUN_A73B);
-      if (!minus(s)) {
-        taken(s);
-        return AT(0xa702);
-      }
-      ldx(s, field(s, DP_COUNT));
-      ldy(s, GIANT_SPIDER_WEB_NONE);
-      lda(s, field(s, (uint16_t)(DP_WEB + c->x)));
-      set_field(s, (uint16_t)(DP_WEB + c->x), c->y);
-      ran(s, GIANT_SPIDER_RUN_A745);
-      return stop(AT(0xa74e));
-    case AT(0xa752):
-      dec_field(s, DP_WEBS);
-      ran(s, GIANT_SPIDER_RUN_A752);
-      return rts(s);
-
-    // Broken, it waits for its webs to be gone.
-    case AT(0xad69):
-      lda(s, field(s, DP_BROKEN));
-      ran(s, GIANT_SPIDER_RUN_AD69);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xad4c);
-      }
-      return AT(0xad6d);
-    case AT(0xad6d):
-      lda(s, field(s, DP_WEBS));
-      ran(s, GIANT_SPIDER_RUN_AD6D);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xad7a);
-      }
-      PORT_COVER(giant_spider_webs_wait);
-      lda(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_AD71);
-      return stop(AT(0xad74));
-    case AT(0xad78):
-      ran(s, GIANT_SPIDER_RUN_AD78);
-      taken(s);
-      return AT(0xad66);
-
-    // --- Its death ----------------------------------------------------------
-    case AT(0xad7a):
-      PORT_COVER(giant_spider_dead);
-      ldx(s, 0x2000);
-      lda(s, field(s, DP_HIT_BY));
-      ran(s, GIANT_SPIDER_RUN_AD7A);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_unpaid);
-        taken(s);
-        return AT(0xad85);
-      }
-      return stop(AT(0xad81));
-    case AT(0xad85):
-      ran(s, GIANT_SPIDER_RUN_AD85);
-      return jsr(s, 0xad85, 0xb109);
-    case AT(0xb109):
-      ldx(s, 0x000a);
-      set_field(s, DP_COUNT, c->x);
-      ran(s, GIANT_SPIDER_RUN_B109);
-      return AT(0xb10e);
-    case AT(0xb10e):
-      ldx(s, field(s, DP_COUNT));
-      lda(s, field(s, (uint16_t)(DP_RECORD + c->x)));
-      ran(s, GIANT_SPIDER_RUN_B10E);
-      return stop(AT(0xb112));
-    case AT(0xb116):
-      lda(s, field(s, DP_COUNT));
-      dec_a(s);
-      dec_a(s);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_B116);
-      if (!minus(s)) {
-        taken(s);
-        return AT(0xb10e);
-      }
-      ran(s, GIANT_SPIDER_RUN_B11E);
-      return rts(s);
-    case AT(0xad88):
-      lda(s, data(s, W_LOAD));
-      sub(s, 0x0028);
-      set_data(s, W_LOAD, c->a);
-      ran(s, GIANT_SPIDER_RUN_AD88);
-      if (minus(s)) {
-        s->k->lost = true;  // `BMI *`: the load gone under, and it hangs
-        return stop(AT(0xad92));
-      }
-      ran(s, GIANT_SPIDER_RUN_AD94);
-      return jsr(s, 0xad94, 0xaf53);
-
-    // `$83:AF53`: twelve puffs, its colours flashing.
-    case AT(0xaf53):
-      lda(s, 0x002c);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AF53);
-      return AT(0xaf58);
-    case AT(0xaf58):
-      ldx(s, field(s, DP_COUNT));
-      place_about(s, T_PUFFS_AT, c->x);
-      ran(s, GIANT_SPIDER_RUN_AF58);
-      return stop(AT(0xaf6a));
-    case AT(0xaf6e):
-    case AT(0xaff8):
-    case AT(0xb02d): {
-      const int at = pc == AT(0xaf6e) ? 0 : pc == AT(0xaff8) ? 1 : 2;
-      static const int RUNS[3] = {GIANT_SPIDER_RUN_AF6E, GIANT_SPIDER_RUN_AFF8,
-                                  GIANT_SPIDER_RUN_B02D};
-      static const int BEGINS[3] = {GIANT_SPIDER_RUN_AF70, GIANT_SPIDER_RUN_AFFA,
-                                    GIANT_SPIDER_RUN_B02F};
-      static const uint32_t PAST[3] = {AT(0xaf7a), AT(0xb004), AT(0xb039)};
-      static const uint32_t CALLS[3] = {AT(0xaf76), AT(0xb000), AT(0xb035)};
-      ran(s, RUNS[at]);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_death_no_room);
-        taken(s);
-        return PAST[at];
-      }
-      names(s, at == 2 ? 0xb277 : 0xb1dd, GIANT_SPIDER_BANK);
-      ran(s, BEGINS[at]);
-      return stop(CALLS[at]);
-    }
-    case AT(0xaf7a):
-    case AT(0xafd3):
-      names(s, 0xffd1, 0x0097);
-      ran(s, pc == AT(0xaf7a) ? GIANT_SPIDER_RUN_AF7A : GIANT_SPIDER_RUN_AFD3);
-      return stop(pc == AT(0xaf7a) ? AT(0xaf80) : AT(0xafd9));
-    case AT(0xaf84):
-    case AT(0xaf95):
-      lda(s, 0x0006);
-      ran(s, pc == AT(0xaf84) ? GIANT_SPIDER_RUN_AF84 : GIANT_SPIDER_RUN_AF95);
-      return stop(pc == AT(0xaf84) ? AT(0xaf87) : AT(0xaf98));
-    case AT(0xaf8b):
-    case AT(0xb004):
-      names(s, 0xfafc, GIANT_SPIDER_BANK);
-      ran(s, pc == AT(0xaf8b) ? GIANT_SPIDER_RUN_AF8B : GIANT_SPIDER_RUN_B004);
-      return stop(pc == AT(0xaf8b) ? AT(0xaf91) : AT(0xb00a));
-    case AT(0xaf9c):
-      ran(s, GIANT_SPIDER_RUN_AF9C);
-      if (count_down(s, 0x0004)) {
-        taken(s);
-        return AT(0xaf58);
-      }
-      lda(s, 0);
-      set_w7e(s, W7E_MOSAIC, c->a);
-      lda(s, 0x000f);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_AFA6);
-      return AT(0xafb2);
-
-    // Coarser in fifteen steps of two ticks, puffs and flashes by turns.
-    case AT(0xafb2):
-      names(s, 0xb0ec, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_AFB2);
-      return stop(AT(0xafb8));
-    case AT(0xafbc):
-      lda(s, (uint16_t)(w7e(s, W7E_MOSAIC) + 1));
-      set_w7e(s, W7E_MOSAIC, c->a);
-      lda(s, 0x0002);
-      ran(s, GIANT_SPIDER_RUN_AFBC);
-      return stop(AT(0xafc8));
-    case AT(0xafcc):
-      lda(s, field(s, DP_COUNT));
-      bit_imm(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_AFCC);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_death_puff);
-        taken(s);
-        return AT(0xafdf);
-      }
-      PORT_COVER(giant_spider_death_flash);
-      return AT(0xafd3);
-    case AT(0xafdd):
-      ran(s, GIANT_SPIDER_RUN_AFDD);
-      taken(s);
-      return AT(0xb00e);
-    case AT(0xafdf):
-      lda(s, field(s, DP_COUNT));
-      asl_a(s);
-      asl_a(s);
-      ldx(s, c->a);
-      place_about(s, T_PUFFS_AT, c->x);
-      ran(s, GIANT_SPIDER_RUN_AFDF);
-      return stop(AT(0xaff4));
-    case AT(0xb00e):
-      dec_field(s, DP_COUNT);
-      ran(s, GIANT_SPIDER_RUN_B00E);
-      if (!zero(s)) {
-        taken(s);
-        return AT(0xafb2);
-      }
-      lda(s, 0x0010);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_B012);
-      return AT(0xb017);
-
-    // Five spiders.
-    case AT(0xb017):
-      ldx(s, field(s, DP_COUNT));
-      place_about(s, T_PUFFS_AT, c->x);
-      ran(s, GIANT_SPIDER_RUN_B017);
-      return stop(AT(0xb029));
-    case AT(0xb039):
-      ran(s, GIANT_SPIDER_RUN_B039);
-      if (count_down(s, 0x0004)) {
-        taken(s);
-        return AT(0xb017);
-      }
-      lda(s, 0x0014);
-      ran(s, GIANT_SPIDER_RUN_B043);
-      return stop(AT(0xb046));
-
-    // What it leaves: a sparkle on level 36, what comes next on 48.
-    case AT(0xb04a):
-      lda(s, field(s, DP_X));
-      set_field(s, DP_AT_X, c->a);
-      lda(s, field(s, DP_Y));
-      set_field(s, DP_AT_Y, c->a);
-      lda(s, data(s, W_LEVEL));
-      cmp(s, LEVEL_36);
-      ran(s, GIANT_SPIDER_RUN_B04A);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_leaves_48);
-        taken(s);
-        return AT(0xb06f);
-      }
-      PORT_COVER(giant_spider_leaves_36);
-      return AT(0xb05a);
-    case AT(0xb05a):
-      lda(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_B05A);
-      return stop(AT(0xb05d));
-    case AT(0xb061):
-      names(s, 0xb55e, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_B061);
-      return stop(AT(0xb067));
-    case AT(0xb06b):
-      ran(s, GIANT_SPIDER_RUN_B06B);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_sparkle_again);
-        taken(s);
-        return AT(0xb05a);
-      }
-      ran(s, GIANT_SPIDER_RUN_B06D);
-      taken(s);
-      return AT(0xb08c);
-    case AT(0xb06f):
-      lda(s, data(s, W_RECORDS));
-      cmp(s, 0x0012);
-      ran(s, GIANT_SPIDER_RUN_B06F);
-      if (!carry(s)) {
-        taken(s);
-        names(s, 0xc687, GIANT_SPIDER_BANK);
-        ran(s, GIANT_SPIDER_RUN_B080);
-        return stop(AT(0xb086));
-      }
-      PORT_COVER(giant_spider_after_waits);
-      lda(s, 0x0004);
-      ran(s, GIANT_SPIDER_RUN_B077);
-      return stop(AT(0xb07a));
-    case AT(0xb07e):
-      ran(s, GIANT_SPIDER_RUN_B07E);
-      taken(s);
-      return AT(0xb06f);
-    case AT(0xb08a):
-      ran(s, GIANT_SPIDER_RUN_B08A);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_after_again);
-        taken(s);
-        return AT(0xb06f);
-      }
-      return AT(0xb08c);
-    case AT(0xb08c):
-      lda(s, 0x0005);
-      ran(s, GIANT_SPIDER_RUN_B08C);
-      return stop(AT(0xb08f));
-
-    // After `JSL $82:8113`, the layer blanked (`boss_bg_clear`).
-    case AT(0xb097):
-      lda(s, 0);
-      set_w7e(s, W7E_SNAKEOID_UP, 0);
-      ran(s, GIANT_SPIDER_RUN_B097);
-      return jsr(s, 0xb09e, 0xb11f);
-
-    // `$83:B11F`: on level 36, a tile of the map put down again.
-    case AT(0xb11f):
-      lda(s, data(s, W_LEVEL));
-      cmp(s, LEVEL_36);
-      ran(s, GIANT_SPIDER_RUN_B11F);
-      if (!zero(s)) {
-        taken(s);
-        return AT(0xb13c);
-      }
-      PORT_COVER(giant_spider_tile_36);
-      ldx(s, 0x0006);
-      ldy(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_B127);
-      return stop(AT(0xb12d));
-    case AT(0xb131):
-      inc_a(s);
-      ldx(s, 0x0006);
-      ldy(s, 0x0001);
-      ran(s, GIANT_SPIDER_RUN_B131);
-      return stop(AT(0xb138));
-    case AT(0xb13c):
-      ran(s, GIANT_SPIDER_RUN_B13C);
-      return rts(s);
-    case AT(0xb0a1):
-      names(s, 0xb100, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_B0A1);
-      return stop(AT(0xb0a7));
-    case AT(0xb0ab):
-      PORT_COVER(giant_spider_ends);
-      ran(s, GIANT_SPIDER_RUN_B0AB);
-      return rts(s);
-    case AT(0xad97):
-      return stop(AT(0xad97));
-
-    // --- `$83:A537`: its picture on its layer, and its flash ----------------
-    case AT(0xa537):
-      ran(s, GIANT_SPIDER_RUN_A537);
-      return jsr(s, 0xa537, 0xa4f1);
-    case AT(0xa4f1):
-      lda(s, field(s, DP_X));
-      set_data(s, W_PLANE_X, c->a);
-      lda(s, field(s, DP_Y));
-      set_data(s, W_PLANE_Y, c->a);
-      ran(s, GIANT_SPIDER_RUN_A4F1);
-      jsl(s, 0xa4fb);
-      lda(s, data(s, W_BG_DMA_CURSOR));
-      ran(s, GIANT_SPIDER_RUN_80E0);
-      rtl(s);
-      ran(s, GIANT_SPIDER_RUN_A4FF);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_picture_waits);
-        taken(s);
-        return AT(0xa511);
-      }
-      lda(s, field(s, DP_PICTURE));
-      cmp(s, field(s, DP_SHOWN));
-      ran(s, GIANT_SPIDER_RUN_A501);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xa511);
-      }
-      PORT_COVER(giant_spider_picture_put);
-      set_field(s, DP_SHOWN, c->a);
-      asl_a(s);
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(T_PICTURE_FIGURE + c->x)));
-      ran(s, GIANT_SPIDER_RUN_A507);
-      return jsr(s, 0xa50e, 0xa448);
-    case AT(0xa511):
-      ran(s, GIANT_SPIDER_RUN_A511);
-      return rts(s);
-    case AT(0xa53a):
-      ran(s, GIANT_SPIDER_RUN_A53A);
-      return jsr(s, 0xa53a, 0xa4a0);
-    case AT(0xa4a0):
-      lda(s, field(s, DP_FLASH));
-      ran(s, GIANT_SPIDER_RUN_A4A0);
-      if (zero(s)) {
-        taken(s);
-        return AT(0xa4c5);
-      }
-      dec_field(s, DP_FLASH);
-      ran(s, GIANT_SPIDER_RUN_A4A4);
-      if (!zero(s)) {
-        PORT_COVER(giant_spider_flashing);
-        taken(s);
-        return AT(0xa4f0);
-      }
-      PORT_COVER(giant_spider_unflash);
-      ldx(s, 0x000a);
-      ran(s, GIANT_SPIDER_RUN_A4A8);
-      for (;;) {
-        ldy(s, field(s, (uint16_t)(DP_RECORD + c->x)));
-        lda(s, (uint16_t)(data(s, (uint16_t)(c->y + REC_FLAGS)) & 0xffefu));
-        set_data(s, (uint16_t)(c->y + REC_FLAGS), c->a);
-        ldx(s, (uint16_t)(c->x - 2));
-        ran(s, GIANT_SPIDER_RUN_A4AB);
-        if (minus(s)) break;
-        taken(s);
-      }
-      names(s, 0xfafc, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_A4BA);
-      return stop(AT(0xa4c0));
-    case AT(0xa4c4):
-      ran(s, GIANT_SPIDER_RUN_A4C4);
-      return rts(s);
-    case AT(0xa4c5):
-      bit_field(s, DP_HIT);
-      ran(s, GIANT_SPIDER_RUN_A4C5);
-      if (!minus(s)) {
-        taken(s);
-        return AT(0xa4f0);
-      }
-      PORT_COVER(giant_spider_flash);
-      set_field(s, DP_HIT, 0);
-      lda(s, 0x0002);
-      set_field(s, DP_FLASH, c->a);
-      lda(s, field(s, DP_LIVES));
-      ran(s, GIANT_SPIDER_RUN_A4C9);
-      if (!zero(s)) {
-        taken(s);
-        return AT(0xa4de);
-      }
-      PORT_COVER(giant_spider_flash_last);
-      names(s, 0xfb1c, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_A4D4);
-      return stop(AT(0xa4da));
-    case AT(0xa4de):
-      ldx(s, 0x000a);
-      ran(s, GIANT_SPIDER_RUN_A4DE);
-      for (;;) {
-        ldy(s, field(s, (uint16_t)(DP_RECORD + c->x)));
-        lda(s, (uint16_t)(data(s, (uint16_t)(c->y + REC_FLAGS)) | 0x0010u));
-        set_data(s, (uint16_t)(c->y + REC_FLAGS), c->a);
-        ldx(s, (uint16_t)(c->x - 2));
-        ran(s, GIANT_SPIDER_RUN_A4E1);
-        if (minus(s)) break;
-        taken(s);
-      }
-      return AT(0xa4f0);
-    case AT(0xa4f0):
-      ran(s, GIANT_SPIDER_RUN_A4F0);
-      return rts(s);
-    case AT(0xa53d):
-      ran(s, GIANT_SPIDER_RUN_A53D);
-      return jsr(s, 0xa53d, 0xa51a);
-    case AT(0xa540):
-      ran(s, GIANT_SPIDER_RUN_A540);
-      return rts(s);
-
-    // --- `$83:AAFC`: going its way ------------------------------------------
-    case AT(0xaafc):
-      lda(s, 0x0008);
-      ldx(s, field(s, DP_X));
-      ldy(s, field(s, DP_Y));
-      ran(s, GIANT_SPIDER_RUN_AAFC);
-      return jsr(s, 0xab03, 0xa87b);
-
-    // `$83:A87B`: the nearest within A, if it is a player, and which way.
-    case AT(0xa87b):
-      set_field(s, DP_TEMP, c->a);
-      ran(s, GIANT_SPIDER_RUN_A87B);
-      return stop(AT(0xa87d));
-    case AT(0xa881): {
-      cmp(s, field(s, DP_TEMP));
-      ran(s, GIANT_SPIDER_RUN_A881);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_nobody_near);
-        taken(s);
-        return AT(0xa8af);
-      }
-      set_field(s, DP_TEMP, c->a);
-      ldy(s, data(s, (uint16_t)(c->x + REC_COLLIDE_ID)));
-      static const struct {
-        uint16_t id;
-        int run;
-      } PLAYERS[] = {{0x0005, GIANT_SPIDER_RUN_A885},
-                     {0x0006, GIANT_SPIDER_RUN_A88F},
-                     {0x0038, GIANT_SPIDER_RUN_A894},
-                     {0x0001, GIANT_SPIDER_RUN_A899}};
-      for (int i = 0; i < 4; i++) {
-        cpy(s, PLAYERS[i].id);
-        ran(s, PLAYERS[i].run);
-        if (zero(s)) {
-          PORT_COVER(giant_spider_player_near);
-          taken(s);
-          return AT(0xa8a0);
-        }
-      }
-      PORT_COVER(giant_spider_other_near);
-      ran(s, GIANT_SPIDER_RUN_A89E);
-      taken(s);
-      return AT(0xa8af);
-    }
-    case AT(0xa8a0):
-      ldy(s, data(s, (uint16_t)(c->x + REC_Y)));
-      lda(s, data(s, (uint16_t)(c->x + REC_X)));
-      push16(s->w, c, c->x);
-      ldx(s, c->a);
-      ran(s, GIANT_SPIDER_RUN_A8A0);
-      return jsr(s, 0xa8a8, 0xa8b5);
-
-    // `$83:A8B5`: which way the point at X and Y is from it, of eight.
-    case AT(0xa8b5):
-      set_data(s, W_BEARING_X, c->x);
-      set_data(s, W_BEARING_Y, c->y);
-      ldx(s, 0);
-      lda(s, field(s, DP_Y));
-      cmp(s, data(s, W_BEARING_Y));
-      ran(s, GIANT_SPIDER_RUN_A8B5);
-      if (zero(s)) {
-        taken(s);
-      } else {
-        lda(s, c->x);
-        adc(s, 0x0001);
-        asl_a(s);
-        asl_a(s);
-        ldx(s, c->a);
-        ran(s, GIANT_SPIDER_RUN_A8C5);
-      }
-      lda(s, field(s, DP_X));
-      cmp(s, data(s, W_BEARING_X));
-      ran(s, GIANT_SPIDER_RUN_A8CC);
-      if (zero(s)) {
-        taken(s);
-      } else {
-        lda(s, c->x);
-        adc(s, 0x0001);
-        ldx(s, c->a);
-        ran(s, GIANT_SPIDER_RUN_A8D3);
-      }
-      lda(s, bus_r16(s->w, s->rom, T_BEARING + c->x) & 0x00ffu);
-      ran(s, GIANT_SPIDER_RUN_A8D8);
-      return rts(s);
-    case AT(0xa8ab):
-      ldx(s, pull16(s->w, c));
-      ldy(s, field(s, DP_TEMP));
-      ran(s, GIANT_SPIDER_RUN_A8AB);
-      return rts(s);
-    case AT(0xa8af):
-      lda(s, 0);
-      ldx(s, 0);
-      ldy(s, 0);
-      ran(s, GIANT_SPIDER_RUN_A8AF);
-      return rts(s);
-
-    case AT(0xab06): {
-      lda(s, field(s, DP_WAY));
-      asl_a(s);
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(T_WAY_STEP + c->x)));
-      add(s, field(s, DP_X));
-      set_field(s, DP_TO_X, c->a);
-      lda(s, data(s, (uint16_t)(T_WAY_STEP + 2 + c->x)));
-      add(s, field(s, DP_Y));
-      set_field(s, DP_TO_Y, c->a);
-      ran(s, GIANT_SPIDER_RUN_AB06);
-      return jsr(s, 0xab1a, 0xa8ed);
-    }
-
-    // `$83:A8ED`: could it stand where it would go? Three probes, each
-    // asked of the ground and of its own wide test. Carry set: no.
-    case AT(0xa8ed):
-      lda(s, 0x0008);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_A8ED);
-      return AT(0xa8f2);
-    case AT(0xa8f2):
-      ldx(s, field(s, DP_COUNT));
-      lda(s, field(s, DP_TO_X));
-      add(s, data(s, (uint16_t)(T_PROBES + c->x)));
-      set_field(s, DP_PROBE_X, c->a);
-      lda(s, field(s, DP_TO_Y));
-      add(s, data(s, (uint16_t)(T_PROBES + 2 + c->x)));
-      set_field(s, DP_PROBE_Y, c->a);
-      lda(s, data(s, W_TICK));
-      and_(s, 0x001f);
-      ran(s, GIANT_SPIDER_RUN_A8F2);
-      if (!zero(s)) {
-        taken(s);
-        return AT(0xa913);
-      }
-      PORT_COVER(giant_spider_probe_told);
-      ldx(s, field(s, DP_PROBE_X));
-      ldy(s, field(s, DP_PROBE_Y));
-      ran(s, GIANT_SPIDER_RUN_A90C);
-      return jsr(s, 0xa910, 0xaa89);
-    case AT(0xa913):
-      ldx(s, field(s, DP_PROBE_X));
-      ldy(s, field(s, DP_PROBE_Y));
-      ran(s, GIANT_SPIDER_RUN_A913);
-      push16(s->w, c, 0xa919);  // `JSR $A97C`
-      wide(s);
-      pull16(s->w, c);          // ...and its `RTS`, in the blocks it ran
-      ran(s, GIANT_SPIDER_RUN_A91A);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_probe_wide);
-        taken(s);
-        return AT(0xa96f);
-      }
-      ldx(s, field(s, DP_PROBE_X));
-      ldy(s, field(s, DP_PROBE_Y));
-      ran(s, GIANT_SPIDER_RUN_A91C);
-      return stop(AT(0xa920));
-    case AT(0xa924):
-      ran(s, GIANT_SPIDER_RUN_A924);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_probe_ground);
-        taken(s);
-        return AT(0xa96f);
-      }
-      ran(s, GIANT_SPIDER_RUN_A926);
-      if (count_down(s, 0x0004)) {
-        taken(s);
-        return AT(0xa8f2);
-      }
-      PORT_COVER(giant_spider_steps);
-      lda(s, field(s, DP_TO_X));
-      set_field(s, DP_X, c->a);
-      lda(s, field(s, DP_TO_Y));
-      set_field(s, DP_Y, c->a);
-      lda(s, 0x000a);
-      set_field(s, DP_COUNT, c->a);
-      ran(s, GIANT_SPIDER_RUN_A930);
-      for (;;) {
-        ldx(s, field(s, DP_COUNT));
-        ldy(s, field(s, (uint16_t)(DP_RECORD + c->x)));
-        lda(s, c->x);
-        asl_a(s);
-        ldx(s, c->a);
-        const uint16_t part = c->y;
-        lda(s, field(s, DP_TO_X));
-        add(s, data(s, (uint16_t)(T_PART_AT + c->x)));
-        set_data(s, (uint16_t)(part + REC_X), c->a);
-        lda(s, field(s, DP_TO_Y));
-        add(s, data(s, (uint16_t)(T_PART_AT + 2 + c->x)));
-        set_data(s, (uint16_t)(part + REC_Y), c->a);
-        lda(s, field(s, DP_COUNT));
-        dec_a(s);
-        dec_a(s);
-        set_field(s, DP_COUNT, c->a);
-        ran(s, GIANT_SPIDER_RUN_A93D);
-        if (minus(s)) break;
-        taken(s);
-      }
-      lda(s, field(s, DP_WAY));
-      asl_a(s);
-      add(s, 0x0020);
-      ldx(s, c->a);
-      lda(s, data(s, (uint16_t)(T_WAY_STEP + c->x)));
-      ldy(s, field(s, DP_PART));
-      set_data(s, (uint16_t)(c->y + REC_PICTURES), c->a);
-      set_c(c, false);
-      ran(s, GIANT_SPIDER_RUN_A95E);
-      return rts(s);
-    case AT(0xa96f):
-      ran(s, GIANT_SPIDER_RUN_A96F);
-      return rts(s);
-
-    case AT(0xab1d):
-      ran(s, GIANT_SPIDER_RUN_AB1D);
-      if (!carry(s)) {
-        taken(s);
-        return AT(0xab22);
-      }
-      PORT_COVER(giant_spider_stopped);
-      ran(s, GIANT_SPIDER_RUN_AB1F);
-      return AT(0xaad2);
-    case AT(0xab22):
-      ran(s, GIANT_SPIDER_RUN_AB22);
-      draw(s, 0xab22);
-      cmp(s, 0x0004);
-      ran(s, GIANT_SPIDER_RUN_AB26);
-      if (!carry(s)) {
-        PORT_COVER(giant_spider_to_spiders);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_AB39);
-        return AT(0xab3f);
-      }
-      ran(s, GIANT_SPIDER_RUN_AB2B);
-      draw(s, 0xab2b);
-      cmp(s, 0x0019);
-      ran(s, GIANT_SPIDER_RUN_AB2F);
-      if (!carry(s)) {
-        PORT_COVER(giant_spider_to_webs);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_AB3C);
-        return AT(0xabdb);
-      }
-      PORT_COVER(giant_spider_goes_on);
-      ran(s, GIANT_SPIDER_RUN_AB34);
-      return rts(s);
-
-    // `$83:AB3F`: its mouth's script, if there is room for spiders.
-    case AT(0xab3f):
-      lda(s, data(s, W_RECORDS));
-      cmp(s, 0x000f);
-      ran(s, GIANT_SPIDER_RUN_AB3F);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_no_spiders);
-        taken(s);
-        return AT(0xab57);
-      }
-      lda(s, 0x0004);
-      set_field(s, DP_PICTURE_TICKS, c->a);
-      lda(s, 0xab58);
-      set_field(s, DP_STATE, c->a);
-      lda(s, T_MOUTH_SCRIPT);
-      ran(s, GIANT_SPIDER_RUN_AB47);
-      return jsr(s, 0xab54, 0xa552);
-    case AT(0xab57):
-      ran(s, GIANT_SPIDER_RUN_AB57);
-      return rts(s);
-
-    // `$83:A552`: the mouth's script, begun with A if it was not playing.
-    // Carry set while it plays.
-    case AT(0xa552):
-      set_c(c, false);
-      ldx(s, field(s, DP_SCRIPT));
-      ran(s, GIANT_SPIDER_RUN_A552);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_script_begins);
-        taken(s);
-        set_field(s, DP_SCRIPT, c->a);
-        set_field(s, DP_SCRIPT_LEFT, 0);
-        ran(s, GIANT_SPIDER_RUN_A579);
-      }
-      return AT(0xa557);
-    case AT(0xa557):
-      dec_field(s, DP_SCRIPT_LEFT);
-      ran(s, GIANT_SPIDER_RUN_A557);
-      if (!minus(s)) {
-        taken(s);
-        set_c(c, true);
-        ran(s, GIANT_SPIDER_RUN_A573);
-        return rts(s);
-      }
-      ldx(s, field(s, DP_PART));
-      lda(s, data(s, field(s, DP_SCRIPT)));
-      ran(s, GIANT_SPIDER_RUN_A55B);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_script_ends);
-        taken(s);
-        set_field(s, DP_SCRIPT, 0);
-        set_c(c, false);
-        ran(s, GIANT_SPIDER_RUN_A575);
-        return rts(s);
-      }
-      PORT_COVER(giant_spider_script_plays);
-      set_data(s, (uint16_t)(c->x + REC_PICTURES), c->a);
-      ldy(s, 0x0002);
-      lda(s, data(s, (uint16_t)(field(s, DP_SCRIPT) + 2)));
-      set_field(s, DP_SCRIPT_LEFT, c->a);
-      lda(s, field(s, DP_SCRIPT));
-      add(s, 0x0004);
-      set_field(s, DP_SCRIPT, c->a);
-      set_c(c, true);
-      ran(s, GIANT_SPIDER_RUN_A561);
-      return rts(s);
-
-    case AT(0xab58):
-      ran(s, GIANT_SPIDER_RUN_AB58);
-      return jsr(s, 0xab58, 0xa552);
-    case AT(0xab5b):
-      ran(s, GIANT_SPIDER_RUN_AB5B);
-      if (carry(s)) {
-        ran(s, GIANT_SPIDER_RUN_AB5D);
-        return rts(s);
-      }
-      taken(s);
-      lda(s, data(s, W_RECORDS));
-      cmp(s, 0x000f);
-      ran(s, GIANT_SPIDER_RUN_AB5E);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_spiders_no_room);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_ABA2);
-        return AT(0xaad2);
-      }
-      ldx(s, 0x0004);
-      lda(s, data(s, W_LEVEL));
-      cmp(s, LEVEL_36);
-      ran(s, GIANT_SPIDER_RUN_AB66);
-      if (!zero(s)) {
-        taken(s);
-      } else {
-        PORT_COVER(giant_spider_spiders_36);  // one, not two
-        ldx(s, 0);
-        ran(s, GIANT_SPIDER_RUN_AB71);
-      }
-      set_field(s, DP_COUNT, c->x);
-      ran(s, GIANT_SPIDER_RUN_AB74);
-      return AT(0xab76);
-    case AT(0xab76):
-      ldx(s, field(s, DP_COUNT));
-      place_about(s, T_SPIDERS_AT, c->x);
-      ran(s, GIANT_SPIDER_RUN_AB76);
-      return stop(AT(0xab88));
-    case AT(0xab8c):
-      ran(s, GIANT_SPIDER_RUN_AB8C);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_spider_no_room);
-        taken(s);
-        return AT(0xab98);
-      }
-      PORT_COVER(giant_spider_spider);
-      names(s, 0xb277, GIANT_SPIDER_BANK);
-      ran(s, GIANT_SPIDER_RUN_AB8E);
-      return stop(AT(0xab94));
-    case AT(0xab98):
-      ran(s, GIANT_SPIDER_RUN_AB98);
-      if (count_down(s, 0x0004)) {
-        taken(s);
-        return AT(0xab76);
-      }
-      ran(s, GIANT_SPIDER_RUN_ABA2);
-      return AT(0xaad2);
-
-    // `$83:ABDB`: webs at the nearest player within 190.
-    case AT(0xabdb):
-      lda(s, 0x00be);
-      ldx(s, field(s, DP_X));
-      ldy(s, field(s, DP_Y));
-      ran(s, GIANT_SPIDER_RUN_ABDB);
-      return jsr(s, 0xabe2, 0xa87b);
-    case AT(0xabe5):
-      cmp(s, 0);
-      ran(s, GIANT_SPIDER_RUN_ABE5);
-      if (zero(s)) {
-        PORT_COVER(giant_spider_no_webs);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_AC12);
-        return rts(s);
-      }
-      PORT_COVER(giant_spider_webs);
-      dec_a(s);
-      dec_a(s);
-      and_(s, 0x0007);
-      inc_a(s);
-      set_field(s, DP_AT_Y, c->a);
-      lda(s, c->y);
-      lsr_a(s);
-      lsr_a(s);
-      lsr_a(s);
-      set_field(s, DP_AT_X, c->a);
-      ran(s, GIANT_SPIDER_RUN_ABEA);
-      return jsr(s, 0xabf8, 0xa79d);
-    case AT(0xabfb):
-      ldy(s, field(s, DP_RECORD));
-      lda(s, 0xf673);
-      set_data(s, (uint16_t)(c->y + REC_PICTURES), c->a);
-      lda(s, 0x0010);
-      set_field(s, DP_WEBBING, c->a);
-      lda(s, 0x0004);
-      set_field(s, DP_PICTURE_TICKS, c->a);
-      lda(s, 0xac13);
-      set_field(s, DP_STATE, c->a);
-      ran(s, GIANT_SPIDER_RUN_ABFB);
-      ran(s, GIANT_SPIDER_RUN_AC12);
-      return rts(s);
-
-    // `$83:AC13`: webbing, a web every eighth frame.
-    case AT(0xac13):
-      lda(s, field(s, DP_WEBBING));
-      dec_a(s);
-      set_field(s, DP_WEBBING, c->a);
-      ran(s, GIANT_SPIDER_RUN_AC13);
-      if (minus(s)) {
-        PORT_COVER(giant_spider_webs_done);
-        taken(s);
-        ldy(s, field(s, DP_RECORD));
-        lda(s, 0xf684);
-        set_data(s, (uint16_t)(c->y + REC_PICTURES), c->a);
-        ran(s, GIANT_SPIDER_RUN_AC2B);
-        return AT(0xaad2);
-      }
-      bit_imm(s, 0x0007);
-      ran(s, GIANT_SPIDER_RUN_AC1A);
-      if (!zero(s)) {
-        taken(s);
-        return AT(0xac2a);
-      }
-      PORT_COVER(giant_spider_webs_again);
-      lda(s, field(s, DP_AT_Y));
-      inc_a(s);
-      and_(s, 0x0007);
-      set_field(s, DP_AT_Y, c->a);
-      ran(s, GIANT_SPIDER_RUN_AC1F);
-      return jsr(s, 0xac27, 0xa79d);
-    case AT(0xac2a):
-      ran(s, GIANT_SPIDER_RUN_AC2A);
-      return rts(s);
-
-    // `$83:A79D`: a web, if fewer than three are out.
-    case AT(0xa79d):
-      lda(s, field(s, DP_WEBS));
-      cmp(s, 0x0003);
-      ran(s, GIANT_SPIDER_RUN_A79D);
-      if (carry(s)) {
-        PORT_COVER(giant_spider_webs_full);
-        taken(s);
-        ran(s, GIANT_SPIDER_RUN_A7B6);
-        return rts(s);
-      }
-      ldx(s, 0x0010);
-      ran(s, GIANT_SPIDER_RUN_A7A4);
-      for (;;) {
-        lda(s, field(s, (uint16_t)(DP_WEB + c->x)));
-        cmp(s, GIANT_SPIDER_WEB_NONE);
-        ran(s, GIANT_SPIDER_RUN_A7A7);
-        if (zero(s)) {
-          taken(s);
-          break;
-        }
-        lda(s, c->x);
-        sub(s, 0x0008);
-        ldx(s, c->a);
-        ran(s, GIANT_SPIDER_RUN_A7AE);
-        if (minus(s)) {
-          PORT_COVER(giant_spider_webs_none_free);
-          ran(s, GIANT_SPIDER_RUN_A7B6);
-          return rts(s);
-        }
-        taken(s);
-      }
-      PORT_COVER(giant_spider_web);
-      inc_field(s, DP_WEBS);
-      push16(s->w, c, c->x);
-      ran(s, GIANT_SPIDER_RUN_A7B7);
-      return stop(AT(0xa7ba));
-    case AT(0xa7be): {
-      ldx(s, pull16(s->w, c));
-      set_field(s, (uint16_t)(DP_WEB + c->x), c->a);
-      push16(s->w, c, c->a);
-      lda(s, field(s, DP_AT_X));
-      set_field(s, (uint16_t)(DP_WEB_LEFT + c->x), c->a);
-      lda(s, field(s, DP_AT_Y));
-      asl_a(s);
-      asl_a(s);
-      asl_a(s);
-      ldy(s, c->a);
-      const uint16_t y = c->y;
-      lda(s, data(s, (uint16_t)(T_WEB_WAY + y)));
-      set_field(s, (uint16_t)(DP_WEB_DX + c->x), c->a);
-      lda(s, data(s, (uint16_t)(T_WEB_WAY + 2 + y)));
-      set_field(s, (uint16_t)(DP_WEB_DY + c->x), c->a);
-      lda(s, data(s, (uint16_t)(T_WEB_WAY + 4 + y)));
-      set_field(s, DP_SCRATCH, c->a);
-      lda(s, data(s, (uint16_t)(T_WEB_WAY + 6 + y)));
-      set_field(s, DP_SCRATCH2, c->a);
-      ldy(s, pull16(s->w, c));
-      const uint16_t web = c->y;
-      lda(s, field(s, DP_X));
-      set_data(s, (uint16_t)(web + REC_X), c->a);
-      lda(s, 0);
-      set_data(s, (uint16_t)(web + REC_X_FRACTION), 0);
-      lda(s, field(s, DP_Y));
-      set_data(s, (uint16_t)(web + REC_Y), c->a);
-      lda(s, field(s, DP_SCRATCH));
-      set_data(s, (uint16_t)(web + REC_PICTURES), c->a);
-      lda(s, 0x0090);
-      set_data(s, (uint16_t)(web + REC_PICTURES_BANK), c->a);
-      lda(s, 0x0009);
-      set_data(s, (uint16_t)(web + REC_COLLIDE_ID), c->a);
-      lda(s, data(s, W_FRAME));
-      set_data(s, (uint16_t)(web + REC_BORN), c->a);
-      lda(s, field(s, DP_SCRATCH2));
-      ora(s, 0x0008);
-      ora(s, data(s, (uint16_t)(web + REC_FLAGS)));
-      set_data(s, (uint16_t)(web + REC_FLAGS), c->a);
-      ran(s, GIANT_SPIDER_RUN_A7BE);
-      return rts(s);
-    }
+    case 0xa7be: return web_made(s);
   }
   s->k->lost = true;
-  return stop(pc);
+  return STOP | pc;
+}
+
+// The registers the routine at each stop reads, which are all a stop answers
+// for, with the status byte: their shims' `in`.
+static uint8_t stop_reads(uint32_t pc) {
+  switch (pc & 0xffffu) {
+    // `thread_yield`, `apu_play_sfx`, `pictures_play`, `actor_slot_free`,
+    // `actor_notify_box`.
+    case 0xacde: case 0xadc9: case 0xae29: case 0xae5b: case 0xaec0:
+    case 0xad24: case 0xad5c: case 0xad74: case 0xaf87: case 0xaf98:
+    case 0xafc8: case 0xb046: case 0xb05d: case 0xb07a: case 0xb08f:
+    case 0xaf4e: case 0xadd2: case 0xade0: case 0xae0e:
+    case 0xadd9: case 0xade7:
+    case 0xae9a: case 0xa74e: case 0xb112:
+    case 0xaaad:
+      return GIANT_SPIDER_READS_A;
+    // `figure_colours_set` and its sprites', `vbl_queue_a_add`,
+    // `thread_set_handler`, `thread_spawn`.
+    case 0xacab: case 0xacb5: case 0xa4c0: case 0xa4da: case 0xa60e:
+    case 0xaf80: case 0xaf91: case 0xafd9: case 0xb00a:
+    case 0xacd7: case 0xae4b: case 0xaeb0: case 0xafb8: case 0xb0a7:
+    case 0xaf3e: case 0xad2e:
+    case 0xae89: case 0xaeee: case 0xaf76: case 0xb000: case 0xb035:
+    case 0xb067: case 0xb086: case 0xab94:
+      return GIANT_SPIDER_READS_A | GIANT_SPIDER_READS_Y;
+    // `player_bearing`, `map_tile_put`, `tile_block_begin`.
+    case 0xada4: case 0xa737: case 0xb138:
+      return GIANT_SPIDER_READS_AXY;
+    // `tile_attrs_at_tile`, `blockmap_cell_ptr`, `actor_nearest`,
+    // `terrain_out_of_bounds`.
+    case 0xa718: case 0xb12d: case 0xa87d: case 0xa920:
+      return GIANT_SPIDER_READS_X | GIANT_SPIDER_READS_Y;
+    // `score_add`: the worth.
+    case 0xad81:
+      return GIANT_SPIDER_READS_X;
+    // The `RTL`, which nothing here changes on the way to.
+    case 0xad97:
+      return GIANT_SPIDER_READS_AXY;
+  }
+  // `actor_slot_alloc`, `boss_bg_queue` and its flip, `spawn_has_room`,
+  // `boss_bg_clear`: none.
+  return 0;
 }
 
 // --- The machine --------------------------------------------------------------
@@ -2193,6 +2201,7 @@ void giant_spider_work_init(GiantSpiderWork* k) {
   k->trace.step = k->steps;
   k->lost = false;
   k->v_unknown = false;
+  k->reads = GIANT_SPIDER_READS_AXY;
 }
 
 void giant_spider_run(Wram* w, const Rom* rom, PortCpu* c, GiantSpiderWork* k) {
@@ -2200,12 +2209,9 @@ void giant_spider_run(Wram* w, const Rom* rom, PortCpu* c, GiantSpiderWork* k) {
   uint32_t pc = c->pc & 0xffffffu;
   for (int i = 0; i < 1024; i++) {
     pc = block(&s, pc);
-    if (k->lost) {
+    if (k->lost || (pc & STOP)) {
       c->pc = pc & 0xffffffu;
-      return;
-    }
-    if (pc & STOP) {
-      c->pc = pc & 0xffffffu;
+      if (!k->lost) k->reads = stop_reads(c->pc);
       return;
     }
   }

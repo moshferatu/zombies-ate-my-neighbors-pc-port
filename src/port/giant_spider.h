@@ -89,15 +89,18 @@
 // new way (`$83:AAE1`), and takes the damage off its health. It returns with
 // carry set, which parks its thread (`thread_call_handler`).
 //
-// **Written as blocks**, as `port/cast.h` is. A stretch begins where a call
-// or a sleep comes back and runs block after block until the next call the
-// harness makes, or the `RTL`. Its own `JSR`s are made here, and an `RTS`
-// goes where the stack says. A return to an address the thread does not know
-// turns the stretch down. It makes three calls itself, whose cost is known:
-// the draws (`rng_next`), whether the last picture has gone up (`$82:80E0`),
-// and the wide test, `$83:A97C`, which is the Snakeoid's `$82:A214` to the
-// byte. The layer's blanking, `$82:8113`, is a call the harness makes
-// (`boss_bg_clear`, `port/bossbg.h`), as it is for Dr. Tongue's head.
+// **How it is written.** A stretch begins where a call or a sleep comes
+// back, and is a function named for what the spider does from there, on to
+// the next call the harness makes, or the `RTL`. Its own `JSR`s leave their
+// returns on the stack as the ROM's do, and where an `RTS` comes back to is
+// checked: an address the thread does not know turns the stretch down. A
+// stop answers for the status byte and for the registers the routine it
+// calls reads, and no others. It makes three calls itself, whose cost is
+// known: the draws (`rng_next`), whether the last picture has gone up
+// (`$82:80E0`), and the wide test, `$83:A97C`, which is the Snakeoid's
+// `$82:A214` to the byte. The layer's blanking, `$82:8113`, is a call the
+// harness makes (`boss_bg_clear`, `port/bossbg.h`), as it is for Dr.
+// Tongue's head.
 //
 // The thread runs with data bank `$83`, its own.
 //
@@ -622,7 +625,15 @@ typedef struct {
   HwTrace trace;   // runs and branches taken, in order: it writes no register
   bool lost;       // a return to an address the thread does not know
   bool v_unknown;  // overflow is the wide test's, which it does not say
+  // The registers the routine it stopped for reads, which are all it answers
+  // for besides the status byte.
+  uint8_t reads;
 } GiantSpiderWork;
+
+#define GIANT_SPIDER_READS_A 0x01u
+#define GIANT_SPIDER_READS_X 0x02u
+#define GIANT_SPIDER_READS_Y 0x04u
+#define GIANT_SPIDER_READS_AXY 0x07u
 
 void giant_spider_work_init(GiantSpiderWork* k);
 
