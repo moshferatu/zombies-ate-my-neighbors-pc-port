@@ -26782,6 +26782,7 @@ static void shim_level_end(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   level_end_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  if (k.only_a) out->regs = COSIM_REG_A;
   if (!k.v_known) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;

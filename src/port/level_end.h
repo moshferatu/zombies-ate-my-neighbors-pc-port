@@ -53,26 +53,35 @@
 // Last, `$82:D44E`: a player whose score has passed the next 40,000 is
 // given a neighbour more, if the two saved fewer than ten; or else a life,
 // a record more in the row, flashed; or with five lives already, 5,000
-// points.
+// points. Those go on the first player's score whichever player has the five
+// lives: `$82:D4C9` gives `$82:D774` the second player's words but not their
+// `$0400`. The port does the same.
 //
 // **The password** is shown after levels whose number is a multiple of four,
 // and it waits for a pad. Otherwise it waits three seconds or for a pad.
 // Then it fades out.
 //
-// All sixteen bonus handlers are ported. They are called by `JSR
-// ($C346,X)`, which the harness does not make, so a stretch is turned down
-// if the record lists an id that is not one of them. The eleven above are
-// one shape with four ways of testing a tally, and are one routine and a
-// table here.
+// All sixteen bonus handlers are ported, and every level's list names only
+// those. They are called by `JSR ($C346,X)`, which the harness does not
+// make, so a stretch would be turned down if a list named another. The
+// eleven above, `$82:CE17` and `$82:CFEB` are one shape with six ways of
+// testing a tally, and are one routine and a table here.
 //
-// **Written as blocks.** Each block runs from an address of the ROM's to
-// the next it goes to: an address after a branch or a `JSR`, or one an
-// `RTS` pulls off the stack. A stretch begins at any address the screen can
-// be come back to at, and runs block after block until it stops: on a sleep,
-// a `WAI`, a sound, a call to the text or the records, or its last `RTL`.
-// So nothing about where it is in its tree of calls has to be known first:
-// the stack says, and a return to an address the port does not know is
-// turned down before the stretch runs.
+// **How it is written.** A stretch begins at any address the screen can be
+// come back to at: after a sleep, a `WAI` or a call the harness makes, or
+// where an `RTS` from one of those lands. It is a function of what the
+// screen does from there, named for it, and it calls on into the next as
+// the ROM's routines do, until it stops: on a sleep, a `WAI`, a sound, a
+// call to the text or the records, or its last `RTL`. A `JSR` leaves its
+// return on the thread's stack as the ROM's does, so a routine that sleeps
+// in the middle is come back to by that return: nothing about where the
+// screen is in its tree of calls has to be known first. A return to an
+// address the port does not know is turned down before the stretch runs.
+//
+// The flags the ROM leaves are kept, because a sleep saves them on the
+// thread's stack; so is what each run of the listing costs. At a stop the
+// port answers for the registers the next routine reads: A alone at a sleep
+// or a sound, all three at the text and the records.
 //
 // Port code: libc only.
 
@@ -504,6 +513,9 @@ typedef struct {
   // It went back to an address the port does not know, or to one of the
   // ROM's own after a handler it does not have: turned down.
   bool lost;
+  // It stopped where the next routine reads only A and the status byte: a
+  // sleep, or a sound. X and Y are not the port's to answer for there.
+  bool only_a;
 } LevelEndWork;
 
 #define LEVEL_END_TM 0x212cu
