@@ -441,6 +441,11 @@ bool thread_stretch_needs_met(const Wram* w, ThreadStretchNeeds needs,
     case TS_NEEDS_SAUCER_AIMED:
       return wram_r16(w, (uint16_t)(c->s + 1)) == SAUCER_START_RETURN &&
              c->x < 0x1f00;
+    case TS_NEEDS_SAUCER_GONE:
+      // `SBC #$0018 : BMI` to itself, below nought.
+      return wram_r16(w, (uint16_t)(c->s + 1)) == SAUCER_DEATH_RETURN &&
+             ((uint16_t)(wram_r16(w, W_SPAWN_LOAD) - SAUCER_LOAD) & 0x8000u) ==
+                 0;
     case TS_NEEDS_ONE_FEWER: {
       const uint16_t player = page(w, c, RANDOM_DP_PLAYER);
       if (player >= 4 || c->db != 0x80) return false;
@@ -7452,6 +7457,267 @@ void saucer_queued(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   ldy(c, wram_r16(w, W_BOSS_Y));
   ran(k, TS_SAUCER_NEAREST_ASK);
   c->pc = SAUCER_NEAREST_CALL_PC;
+}
+
+// --- the saucer shot down ----------------------------------------------------
+
+// `$82:87C0`: whoever hit it last is paid.
+void saucer_shot_down(Wram* w, const Rom* rom, PortCpu* c,
+                      ThreadStretchWork* k) {
+  (void)rom;
+  PORT_COVER(saucer_downed_paid);
+  ldx(c, SAUCER_AWARD);
+  lda(c, page(w, c, SAUCER_DP_HIT_BY));
+  ran(k, TS_SAUCER_SHOT_DOWN);
+  c->pc = SAUCER_SCORE_CALL_PC;
+}
+
+// `$82:883F`, and `$82:88E5` after its plane has gone up: the mosaic off at
+// the frame's end.
+static void saucer_mosaic_off_ask(PortCpu* c, ThreadStretchWork* k,
+                                  uint32_t call) {
+  lda(c, SAUCER_JOB_MOSAIC_OFF);
+  ldy(c, SAUCER_JOB_BANK);
+  ran(k, TS_LDA_LDY_IMM);
+  c->pc = call;
+}
+
+// `$82:87C9`: counted by the side that hit it, as `$80:9D6A` finds the side,
+// and `JSR $8835`, to shut its hatch if it is open.
+void saucer_scored(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
+  (void)rom;
+  // `AND #$8000 : ASL A : ROL A : ROL A`: bit 15, doubled.
+  const bool side_b = (page(w, c, SAUCER_DP_HIT_BY) & 0x8000u) != 0;
+  set_c(c, false);
+  lda(c, side_b ? 2 : 0);
+  ran(k, TS_SAUCER_SCORED);
+  jsl_and_back(w, c, 0x87d1u);
+  ldx(c, 0);
+  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
+  ran(k, TS_KILLER_SIDE);
+  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
+    ran(k, TS_TAKEN);
+  } else {
+    ldx(c, 2);
+    ran(k, TS_KILLER_OTHER);
+  }
+  ran(k, TS_RTL);
+  count(w, c, (uint16_t)(W_SAUCERS_DOWNED_BY_SIDE + c->x), 1);
+  push16(w, c, SAUCER_DEATH_RETURN);
+  lda(c, page(w, c, SAUCER_DP_HATCH));
+  cmp16(c, c->a, 0xffffu);
+  ran(k, TS_SAUCER_COUNTED);
+  if (c->a == 0xffffu) {
+    PORT_COVER(saucer_downed_shut);
+    ran(k, TS_TAKEN);
+    saucer_mosaic_off_ask(c, k, SAUCER_MOSAIC_OFF_CALL_PC);
+    return;
+  }
+  PORT_COVER(saucer_downed_open);
+  push16(w, c, SAUCER_DEATH_HATCH_RETURN);
+  lda(c, page(w, c, SAUCER_DP_HATCH));
+  ran(k, TS_SAUCER_HATCH_ASK);
+  c->pc = SAUCER_HATCH_FREE_CALL_PC;
+}
+
+// `$82:849C`: its hatch freed, and no more hits.
+void saucer_hatch_freed(Wram* w, const Rom* rom, PortCpu* c,
+                        ThreadStretchWork* k) {
+  (void)rom;
+  lda(c, 0xffffu);
+  set_page(w, c, SAUCER_DP_HATCH, c->a);
+  lda(c, 0);
+  ldy(c, 0);
+  ran(k, TS_SAUCER_HATCH_FREED);
+  c->pc = SAUCER_UNHANDLED_CALL_PC;
+}
+
+// `$82:883F`, back from shutting it.
+void saucer_mosaic_off(Wram* w, const Rom* rom, PortCpu* c,
+                       ThreadStretchWork* k) {
+  (void)w;
+  (void)rom;
+  saucer_mosaic_off_ask(c, k, SAUCER_MOSAIC_OFF_CALL_PC);
+}
+
+// `$82:8849`: its colours, by the tick, and the sound on the flash's.
+static void saucer_fall(Wram* w, PortCpu* c, ThreadStretchWork* k) {
+  lda(c, (uint16_t)(wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_BIT));
+  ran(k, TS_SAUCER_FALL_TICK);
+  if (c->a != 0) {
+    PORT_COVER(saucer_falls_flashing);
+    ran(k, TS_TAKEN);
+    lda(c, SAUCER_FALL_SOUND);
+    ran(k, TS_LDA_IMM);
+    c->pc = SAUCER_FALL_SOUND_CALL_PC;
+    return;
+  }
+  PORT_COVER(saucer_falls_lit);
+  lda(c, SAUCER_COLOURS);
+  ldy(c, SAUCER_COLOURS_BANK);
+  ran(k, TS_LDA_LDY_IMM);
+  c->pc = SAUCER_OWN_COLOURS_CALL_PC;
+}
+
+void saucer_falls(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
+  (void)rom;
+  saucer_fall(w, c, k);
+}
+
+// `$82:8864`, and `$82:88A9` after the last shake: the flash's colours.
+static void saucer_flash_ask(PortCpu* c, ThreadStretchWork* k, uint32_t call) {
+  lda(c, SAUCER_FALL_COLOURS);
+  ldy(c, SAUCER_FALL_COLOURS_BANK);
+  ran(k, TS_LDA_LDY_IMM);
+  c->pc = call;
+}
+
+void saucer_fall_heard(Wram* w, const Rom* rom, PortCpu* c,
+                       ThreadStretchWork* k) {
+  (void)w;
+  (void)rom;
+  saucer_flash_ask(c, k, SAUCER_FLASH_CALL_PC);
+}
+
+// A draw from `rng`, in A, as a shake: `AND #$0007 : SEC : SBC #$0003 : CLC
+// : ADC place : SEC : SBC #from`, where the picture is drawn from.
+static uint16_t saucer_shake(PortCpu* c, uint16_t place, uint16_t from) {
+  lda(c, (uint16_t)(c->a & SAUCER_SHAKE_MASK));
+  set_c(c, true);
+  lda(c, sbc16(c, c->a, SAUCER_SHAKE_LEFT));
+  set_c(c, false);
+  lda(c, adc16(c, c->a, place));
+  set_c(c, true);
+  lda(c, sbc16(c, c->a, from));
+  return c->a;
+}
+
+// `$82:8872`, with a draw: the picture shaken across.
+void saucer_shake_x(Wram* w, const Rom* rom, PortCpu* c,
+                    ThreadStretchWork* k) {
+  (void)rom;
+  wram_w16(w, W_SAUCER_PICTURE_X,
+           saucer_shake(c, wram_r16(w, W_BOSS_X), SAUCER_PICTURE_X_FROM));
+  ran(k, TS_SAUCER_SHAKE_X);
+  c->pc = SAUCER_SHAKE_Y_CALL_PC;
+}
+
+// `$82:8888`, with another: ...and up or down, and two ticks' sleep.
+void saucer_shake_y(Wram* w, const Rom* rom, PortCpu* c,
+                    ThreadStretchWork* k) {
+  (void)rom;
+  wram_w16(w, W_SAUCER_PICTURE_Y,
+           saucer_shake(c, wram_r16(w, W_BOSS_Y), SAUCER_PICTURE_Y_FROM));
+  lda(c, SAUCER_SHAKE_TICKS);
+  ran(k, TS_SAUCER_SHAKE_Y);
+  c->pc = SAUCER_SHAKE_SLEEP_PC;
+}
+
+// `$82:88A1`: another shake, until a tick with none of bits 1-4.
+void saucer_shake_woke(Wram* w, const Rom* rom, PortCpu* c,
+                       ThreadStretchWork* k) {
+  (void)rom;
+  lda(c, (uint16_t)(wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_MASK));
+  ran(k, TS_SAUCER_FALL_WOKE);
+  if (c->a != 0) {
+    ran(k, TS_TAKEN);
+    saucer_fall(w, c, k);
+    return;
+  }
+  PORT_COVER(saucer_fallen);
+  saucer_flash_ask(c, k, SAUCER_LAST_FLASH_CALL_PC);
+}
+
+// `$82:88B3`: the sound once more.
+void saucer_last_flashed(Wram* w, const Rom* rom, PortCpu* c,
+                         ThreadStretchWork* k) {
+  (void)w;
+  (void)rom;
+  lda(c, SAUCER_FALL_SOUND);
+  ran(k, TS_LDA_IMM);
+  c->pc = SAUCER_LAST_SOUND_CALL_PC;
+}
+
+// `$82:88BA`: fifteen mosaics to come, and the first queued.
+void saucer_last_heard(Wram* w, const Rom* rom, PortCpu* c,
+                       ThreadStretchWork* k) {
+  (void)rom;
+  lda(c, SAUCER_MOSAICS);
+  set_page(w, c, SAUCER_DP_MOSAICS_LEFT, c->a);
+  lda(c, SAUCER_JOB_MOSAIC);
+  ldy(c, SAUCER_JOB_BANK);
+  ran(k, TS_SAUCER_LAST_HEARD);
+  c->pc = SAUCER_MOSAIC_CALL_PC;
+}
+
+// `$82:88C9`: two ticks between them.
+void saucer_mosaic_queued(Wram* w, const Rom* rom, PortCpu* c,
+                          ThreadStretchWork* k) {
+  (void)w;
+  (void)rom;
+  lda(c, SAUCER_MOSAIC_TICKS);
+  ran(k, TS_LDA_IMM);
+  c->pc = SAUCER_MOSAIC_SLEEP_PC;
+}
+
+// `$82:88D0`: the next, or its plane cleared after the last.
+void saucer_mosaic_woke(Wram* w, const Rom* rom, PortCpu* c,
+                        ThreadStretchWork* k) {
+  (void)rom;
+  count(w, c, (uint16_t)(c->d + SAUCER_DP_MOSAICS_LEFT), -1);
+  ran(k, TS_SAUCER_MOSAIC_COUNT);
+  if (page(w, c, SAUCER_DP_MOSAICS_LEFT) != 0) {
+    ran(k, TS_TAKEN);
+    lda(c, SAUCER_JOB_MOSAIC);
+    ldy(c, SAUCER_JOB_BANK);
+    ran(k, TS_LDA_LDY_IMM);
+    c->pc = SAUCER_MOSAIC_CALL_PC;
+    return;
+  }
+  PORT_COVER(saucer_mosaics_over);
+  c->pc = SAUCER_PLANE_CLEAR_CALL_PC;
+}
+
+// `$82:88D8`: a tick's sleep.
+void saucer_plane_waits(Wram* w, const Rom* rom, PortCpu* c,
+                        ThreadStretchWork* k) {
+  (void)w;
+  (void)rom;
+  lda(c, SAUCER_PLANE_TICKS);
+  ran(k, TS_LDA_IMM);
+  c->pc = SAUCER_PLANE_SLEEP_PC;
+}
+
+// `$82:88DF`: `JSL $82:80E0`, which is `LDA $1D54 : RTL`, and while that is
+// not zero its plane has not all been cleared.
+void saucer_plane_woke(Wram* w, const Rom* rom, PortCpu* c,
+                       ThreadStretchWork* k) {
+  (void)rom;
+  jsl_and_back(w, c, (uint16_t)c->pc);
+  lda(c, wram_r16(w, W_BG_DMA_CURSOR));
+  ran(k, TS_FIGURE_WAIT_ASK);
+  if (c->a != 0) {
+    PORT_COVER(saucer_plane_clearing);
+    ran(k, TS_TAKEN);
+    lda(c, SAUCER_PLANE_TICKS);
+    ran(k, TS_LDA_IMM);
+    c->pc = SAUCER_PLANE_SLEEP_PC;
+    return;
+  }
+  PORT_COVER(saucer_plane_cleared);
+  saucer_mosaic_off_ask(c, k, SAUCER_LAST_MOSAIC_OFF_CALL_PC);
+}
+
+// `$82:88EF`: back from `JSR $8835`, and its weight off the level's load.
+void saucer_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
+  (void)rom;
+  PORT_COVER(saucer_gone);
+  pull16(w, c);
+  set_c(c, true);
+  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), SAUCER_LOAD));
+  wram_w16(w, W_SPAWN_LOAD, c->a);
+  ran(k, TS_SAUCER_GONE);
+  c->pc = SAUCER_ENDS_PC;
 }
 
 // `$82:84DD`, with the nearest record in X: the spot on the side it is on,

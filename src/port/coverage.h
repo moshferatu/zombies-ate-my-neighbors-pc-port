@@ -2734,6 +2734,17 @@
   X(figure_placed, "ts_figure_waited", "...or up: its place, and its first part asked for") \
   X(figure_part_made, "ts_figure_part", "a part made, and the next asked for") \
   X(figure_parts_made, "ts_figure_part", "...or the fourth, and off to choose") \
+  X(saucer_downed_paid, "ts_saucer_shot_down", "shot down: whoever hit it last is paid") \
+  X(saucer_downed_open, "ts_saucer_scored", "counted, with its hatch open: it is shut") \
+  X(saucer_downed_shut, "ts_saucer_scored", "...or with it shut already") \
+  X(saucer_falls_lit, "ts_saucer_falls", "falling, on a tick without bit 1: its own colours") \
+  X(saucer_falls_flashing, "ts_saucer_falls", "...or with it: the flash's, and its sound") \
+  X(saucer_fallen, "ts_saucer_shake_woke", "a tick that is a multiple of 32: the shaking is over") \
+  X(saucer_mosaics_over, "ts_saucer_mosaic_woke", "the fifteenth mosaic: its plane cleared") \
+  X(saucer_plane_clearing, "ts_saucer_plane_woke", "its plane not all cleared: another tick") \
+  X(saucer_plane_cleared, "ts_saucer_plane_woke", "...or cleared: the mosaic off") \
+  X(saucer_gone, "ts_saucer_gone", "its weight given back, and the thread's end") \
+  X(saucer_mosaic_job, "saucer_mosaic_job", "the mosaic by the tick, as the saucer dies") \
   X(werewolf_dressed, "ts_werewolf_made", "its record made: its picture, and twenty ticks' sleep") \
   X(werewolf_leapt, "ts_werewolf_crouched", "a crouch's pictures shown: it is in the air") \
   X(werewolf_flew, "werewolf_frame", "a pass of a pounce") \

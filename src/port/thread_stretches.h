@@ -573,6 +573,34 @@
 //   $82:84DD  the spot set beside it on the side that thing is on, as a
 //             hunting saucer sets it, and its first sleep
 //
+// ## The saucer shot down, `$82:87C0`
+//
+// `saucer_frame` leaves here once its health is below nought. From there:
+//
+//   $82:87C0  whoever hit it last is paid `$4500`: `$34` is what last hit
+//             it, with its top bit set for the second player
+//   $82:87C9  ...and counted at `$1FE4`, by the side that player is on
+//             (`$80:9D6A`). If its hatch is open it is shut, as
+//             `port/saucer.c` shuts it, by `JSR $8496`
+//   $82:849C  ...which takes its handler away, and its `RTS` (a link)
+//   $82:883F  The mosaic is queued off, and it falls:
+//   $82:8849  on a tick with bit 1 set it takes the flash's colours and
+//             sound `$21` plays, and otherwise it takes its own
+//   $82:8872  ...and its picture is shaken: drawn from three pixels left of
+//             where it should be to four right, and as far up or down,
+//   $82:88A1  ...two ticks a shake, until a tick that is a multiple of 32.
+//             Then the flash's colours and the sound once more
+//   $82:88BA  ...and the mosaic by the tick, fifteen times two ticks apart:
+//             `$82:88F0`, which is `boss_mosaic_job` to the byte
+//   $82:88D8  Its plane is cleared, and it waits a tick at a time until
+//             that has gone up
+//   $82:88DF  ...and then the mosaic is turned off, by `$82:8903`, which is
+//             `mosaic_off_job` to the byte
+//   $82:88EF  Back from `JSR $8835`, its twenty-four come off the level's
+//             load and the thread ends on its `RTL`. Where the load would
+//             go negative the ROM spins on a `BMI` to itself for good,
+//             which is refused.
+//
 // ## One instruction or two
 //
 // What stands by itself between two calls and belongs to nothing ported: a
@@ -2424,6 +2452,66 @@ extern const uint16_t FIGURE_PART_RETURNS[FIGURE_PARTS];
 #define SAUCER_DP_PLACE_Y 0x02
 #define SAUCER_DP_12 0x12                 // cleared; I have not followed it
 
+// ...and shot down: each stretch is where a call comes back.
+#define SAUCER_SHOT_DOWN_PC 0x8287c0u     // `SAUCER_DEAD_PC`
+#define SAUCER_SCORE_CALL_PC 0x8287c5u    // `JSL score_add`
+#define SAUCER_SCORED_PC 0x8287c9u
+#define SAUCER_HATCH_FREE_CALL_PC 0x828498u  // `JSL actor_slot_free`
+#define SAUCER_HATCH_FREED_PC 0x82849cu
+#define SAUCER_UNHANDLED_CALL_PC 0x8284a7u   // `JSL thread_set_handler`
+#define SAUCER_HATCH_SHUT_RTS_PC 0x8284abu   // a link, back to `$883F`
+#define SAUCER_HATCH_SHUT_PC 0x82883fu
+#define SAUCER_MOSAIC_OFF_CALL_PC 0x828845u  // `JSL vbl_queue_a_add`
+#define SAUCER_FALLS_PC 0x828849u
+#define SAUCER_OWN_COLOURS_CALL_PC 0x828857u  // `JSL figure_colours_set`
+#define SAUCER_OWN_COLOURS_BRA_PC 0x82885bu   // a link, to the shake
+#define SAUCER_FALL_SOUND_CALL_PC 0x828860u   // `JSL apu_play_sfx`
+#define SAUCER_FALL_HEARD_PC 0x828864u
+#define SAUCER_FLASH_CALL_PC 0x82886au     // `JSL figure_colours_set`
+#define SAUCER_SHAKE_CALL_PC 0x82886eu     // `JSL rng`, a link
+#define SAUCER_SHAKE_X_PC 0x828872u
+#define SAUCER_SHAKE_Y_CALL_PC 0x828884u   // `JSL rng`
+#define SAUCER_SHAKE_Y_PC 0x828888u
+#define SAUCER_SHAKE_SLEEP_PC 0x82889du    // `JSL thread_yield`
+#define SAUCER_SHAKE_WOKE_PC 0x8288a1u
+#define SAUCER_LAST_FLASH_CALL_PC 0x8288afu   // `JSL figure_colours_set`
+#define SAUCER_LAST_FLASHED_PC 0x8288b3u
+#define SAUCER_LAST_SOUND_CALL_PC 0x8288b6u   // `JSL apu_play_sfx`
+#define SAUCER_LAST_HEARD_PC 0x8288bau
+#define SAUCER_MOSAIC_CALL_PC 0x8288c5u    // `JSL vbl_queue_a_add`
+#define SAUCER_MOSAIC_QUEUED_PC 0x8288c9u
+#define SAUCER_MOSAIC_SLEEP_PC 0x8288ccu   // `JSL thread_yield`
+#define SAUCER_MOSAIC_WOKE_PC 0x8288d0u
+#define SAUCER_PLANE_CLEAR_CALL_PC 0x8288d4u  // `JSL boss_bg_clear`
+#define SAUCER_PLANE_WAITS_PC 0x8288d8u
+#define SAUCER_PLANE_SLEEP_PC 0x8288dbu    // `JSL thread_yield`
+#define SAUCER_PLANE_WOKE_PC 0x8288dfu
+#define SAUCER_LAST_MOSAIC_OFF_CALL_PC 0x8288ebu  // `JSL vbl_queue_a_add`
+#define SAUCER_GONE_PC 0x8288efu           // `RTS`, back to `$87DB`
+#define SAUCER_ENDS_PC 0x8287e7u           // `RTL`: the thread is over
+#define SAUCER_DEATH_RETURN 0x87dau        // what `JSR $8835` leaves
+#define SAUCER_DEATH_HATCH_RETURN 0x883eu  // ...and `JSR $8496`
+#define SAUCER_AWARD 0x4500u
+#define SAUCER_DP_HIT_BY 0x34              // what hit it last, `$8000` the second player's
+#define SAUCER_DP_MOSAICS_LEFT 0x2a        // `SAUCER_DP_TIMER`, reused
+#define W_SAUCERS_DOWNED_BY_SIDE 0x1fe4u   // a word for each side
+#define SAUCER_JOB_MOSAIC 0x88f0u          // `$82:88F0`
+#define SAUCER_JOB_MOSAIC_OFF 0x8903u      // `$82:8903`
+#define SAUCER_JOB_BANK 0x0082
+#define SAUCER_FALL_SOUND 0x0021
+#define SAUCER_FALL_TICK_BIT 0x0002u       // the flash's colours on these ticks
+#define SAUCER_FALL_TICK_MASK 0x001eu      // ...falling until none of these
+#define SAUCER_SHAKE_MASK 0x0007u
+#define SAUCER_SHAKE_LEFT 0x0003u
+#define SAUCER_SHAKE_TICKS 0x0002
+#define SAUCER_MOSAICS 0x000f
+#define SAUCER_MOSAIC_TICKS 0x0002
+#define SAUCER_PLANE_TICKS 0x0001
+#define SAUCER_FALL_COLOURS 0xffd1u        // the flash's, as `port/saucer.c` has them
+#define SAUCER_FALL_COLOURS_BANK 0x0097
+#define SAUCER_PICTURE_X_FROM 0x004f       // where its picture is drawn from, less
+#define SAUCER_PICTURE_Y_FROM 0x00c4       // ...where it is
+
 // name, first instruction, the one after its last, and how many branches
 // in it are always taken. `tools/cycles816.py` prices each.
 #define TS_BLOCKS(X) \
@@ -2948,7 +3036,19 @@ extern const uint16_t FIGURE_PART_RETURNS[FIGURE_PARTS];
   X(TS_SAUCER_DRAWN, 0x82876a, 0x828782, 0) \
   X(TS_SAUCER_QUEUED, 0x828786, 0x8287aa, 0)    /* the JSR too */ \
   X(TS_SAUCER_NEAREST_ASK, 0x8284ce, 0x8284d9, 0) \
-  X(TS_SAUCER_AIMED, 0x8284dd, 0x828505, 0)     /* the RTS too */
+  X(TS_SAUCER_AIMED, 0x8284dd, 0x828505, 0)     /* the RTS too */ \
+  X(TS_SAUCER_SHOT_DOWN, 0x8287c0, 0x8287c5, 0) \
+  X(TS_SAUCER_SCORED, 0x8287c9, 0x8287d5, 0)    /* the JSL too */ \
+  X(TS_SAUCER_COUNTED, 0x8287d5, 0x8287db, 0)   /* and $8835-$883C */ \
+  X(TS_SAUCER_HATCH_ASK, 0x82883c, 0x82883f, 0) /* and $8496 LDA $36 */ \
+  X(TS_SAUCER_HATCH_FREED, 0x82849c, 0x8284a7, 0) \
+  X(TS_SAUCER_FALL_TICK, 0x828849, 0x828851, 0) \
+  X(TS_SAUCER_SHAKE_X, 0x828872, 0x828884, 0) \
+  X(TS_SAUCER_SHAKE_Y, 0x828888, 0x82889d, 0) \
+  X(TS_SAUCER_FALL_WOKE, 0x8288a1, 0x8288a9, 0) \
+  X(TS_SAUCER_LAST_HEARD, 0x8288ba, 0x8288c5, 0) \
+  X(TS_SAUCER_MOSAIC_COUNT, 0x8288d0, 0x8288d4, 0) \
+  X(TS_SAUCER_GONE, 0x8287db, 0x8287e7, 0)      /* and the RTS at $88EF */
 
 enum {
 #define X(name, from, to, taken) name,
@@ -3012,6 +3112,8 @@ typedef enum {
   TS_NEEDS_VAMPIRE_NEXT,    // ...and what it does after firing, one of three
   TS_NEEDS_FIGURE_PART,    // a record in A, and a part's `JSR` to return to
   TS_NEEDS_SAUCER_AIMED,   // a record in X, and the start's `JSR` to return to
+  TS_NEEDS_SAUCER_GONE,    // `JSR $8835` to return to, and a load to give its
+                           // weight back from
   TS_NEEDS_PLAYER_LOAD,    // the level's load holds a player's
   TS_NEEDS_SLIMED,         // the player's two records in low WRAM, and which
                            // player
@@ -3424,6 +3526,22 @@ bool thread_stretch_needs_met(const Wram* w, ThreadStretchNeeds needs,
   X(saucer_drawn, "$82:876A", SAUCER_DRAWN_PC, saucer_drawn, SAUCER, TS_NEEDS_NOTHING) \
   X(saucer_queued, "$82:8786", SAUCER_QUEUED_PC, saucer_queued, SAUCER, TS_NEEDS_NOTHING) \
   X(saucer_aimed, "$82:84DD", SAUCER_AIMED_PC, saucer_aimed, SAUCER, TS_NEEDS_SAUCER_AIMED) \
+  X(saucer_shot_down, "$82:87C0", SAUCER_SHOT_DOWN_PC, saucer_shot_down, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_scored, "$82:87C9", SAUCER_SCORED_PC, saucer_scored, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_hatch_freed, "$82:849C", SAUCER_HATCH_FREED_PC, saucer_hatch_freed, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_hatch_shut, "$82:883F", SAUCER_HATCH_SHUT_PC, saucer_mosaic_off, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_falls, "$82:8849", SAUCER_FALLS_PC, saucer_falls, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_fall_heard, "$82:8864", SAUCER_FALL_HEARD_PC, saucer_fall_heard, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_shake_x, "$82:8872", SAUCER_SHAKE_X_PC, saucer_shake_x, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_shake_y, "$82:8888", SAUCER_SHAKE_Y_PC, saucer_shake_y, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_shake_woke, "$82:88A1", SAUCER_SHAKE_WOKE_PC, saucer_shake_woke, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_last_flashed, "$82:88B3", SAUCER_LAST_FLASHED_PC, saucer_last_flashed, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_last_heard, "$82:88BA", SAUCER_LAST_HEARD_PC, saucer_last_heard, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_mosaic_queued, "$82:88C9", SAUCER_MOSAIC_QUEUED_PC, saucer_mosaic_queued, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_mosaic_woke, "$82:88D0", SAUCER_MOSAIC_WOKE_PC, saucer_mosaic_woke, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_plane_waits, "$82:88D8", SAUCER_PLANE_WAITS_PC, saucer_plane_waits, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_plane_woke, "$82:88DF", SAUCER_PLANE_WOKE_PC, saucer_plane_woke, SAUCER_DEATH, TS_NEEDS_NOTHING) \
+  X(saucer_gone, "$82:88EF", SAUCER_GONE_PC, saucer_gone, SAUCER_DEATH, TS_NEEDS_SAUCER_GONE) \
   X(fourth_prize, "$80:EA02", FOURTH_PRIZE_PC, fourth_prize, FOURTH_PRIZE, TS_NEEDS_NOTHING) \
   X(fourth_draw, "$82:DC57", FOURTH_DRAW_PC, fourth_draw, FOURTH_PRIZE, TS_NEEDS_NOTHING) \
   X(hover_enter, "$83:B7F6", HOVER_PC, hover_enter, HOVER, TS_NEEDS_NOTHING) \

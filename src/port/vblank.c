@@ -406,6 +406,11 @@ void boss_mosaic_job(Wram* w, PortCpu* c, HwTrace* t) {
   mosaic_from(w, c, t, W_SCHED_TICK, MT_HEAD);
 }
 
+void saucer_mosaic_job(Wram* w, PortCpu* c, HwTrace* t) {
+  PORT_COVER(saucer_mosaic_job);
+  mosaic_from(w, c, t, W_SCHED_TICK, MT_HEAD);
+}
+
 void mosaic_off_job(Wram* w, PortCpu* c, HwTrace* t) {
   (void)w;
   PORT_COVER(mosaic_off_job);

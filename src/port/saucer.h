@@ -9,7 +9,8 @@
 //   $82:87B1  saucer_frame        the state body, then the lights
 //   $82:83E3  saucer_frame_shown  the rest of a pass that slept in the middle
 //
-// What is not here is the thread's setup, and its end once it is shot down.
+// What is not here is the thread's setup, and its end once it is shot down:
+// both are stretches, in `port/thread_stretches.h`.
 //
 // ## What a saucer does
 //
@@ -81,7 +82,7 @@
 
 #define SAUCER_FRAME_PC 0x8287b1u
 #define SAUCER_YIELD_PC 0x8287adu  // `JSL thread_yield`, A already 1
-#define SAUCER_DEAD_PC 0x8287c0u   // past the `BPL`, its health in A
+#define SAUCER_DEAD_PC 0x8287c0u   // past the `BPL`, its health in A: shot down
 #define SAUCER_YIELD_TICKS 1
 
 // The yield inside the routine that shows the hatch, and where it returns.

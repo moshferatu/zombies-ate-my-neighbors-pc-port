@@ -10186,6 +10186,20 @@ static const CosimRun TS_COST[TS_BLOCK_COUNT] = {
     [TS_SAUCER_NEAREST_ASK] = {114, 11, 1},
     // The tables are read from the cartridge, through X.
     [TS_SAUCER_AIMED] = {464, 44, 3},
+    // ...and shot down. `$80:9D6A` is the killer's side's blocks, and its
+    // plane's wait the figure's.
+    [TS_SAUCER_SHOT_DOWN] = {46, 5, 1},
+    [TS_SAUCER_SCORED] = {136, 12, 1},
+    [TS_SAUCER_COUNTED] = {160, 13, 1},  // INC : JSR, LDA dp : CMP : BEQ
+    [TS_SAUCER_HATCH_ASK] = {68, 5, 1},  // JSR, LDA dp
+    [TS_SAUCER_HATCH_FREED] = {82, 11, 1},
+    [TS_SAUCER_FALL_TICK] = {64, 8, 0},
+    [TS_SAUCER_SHAKE_X] = {158, 18, 0},
+    [TS_SAUCER_SHAKE_Y] = {176, 21, 0},
+    [TS_SAUCER_FALL_WOKE] = {64, 8, 0},
+    [TS_SAUCER_LAST_HEARD] = {82, 11, 1},
+    [TS_SAUCER_MOSAIC_COUNT] = {62, 4, 1},
+    [TS_SAUCER_GONE] = {150, 13, 0},  // RTS, SEC : LDA : SBC : STA : BMI
     // The word at `$1F98` is in low WRAM through bank `$80`.
     [TS_SLIMED] = {794, 70, 12},
     [TS_SLIMED_REST] = {86, 8, 1},
@@ -10686,6 +10700,16 @@ static const uint32_t TS_EXITS_FIGURE[] = {
 static const uint32_t TS_EXITS_SAUCER[] = {
     SAUCER_COLOURS_CALL_PC, SAUCER_DRAW_CALL_PC, SAUCER_QUEUE_CALL_PC,
     SAUCER_NEAREST_CALL_PC, SAUCER_YIELD_PC};
+static const uint32_t TS_EXITS_SAUCER_DEATH[] = {
+    SAUCER_SCORE_CALL_PC,       SAUCER_HATCH_FREE_CALL_PC,
+    SAUCER_UNHANDLED_CALL_PC,   SAUCER_MOSAIC_OFF_CALL_PC,
+    SAUCER_OWN_COLOURS_CALL_PC, SAUCER_FALL_SOUND_CALL_PC,
+    SAUCER_FLASH_CALL_PC,       SAUCER_SHAKE_Y_CALL_PC,
+    SAUCER_SHAKE_SLEEP_PC,      SAUCER_LAST_FLASH_CALL_PC,
+    SAUCER_LAST_SOUND_CALL_PC,  SAUCER_MOSAIC_CALL_PC,
+    SAUCER_MOSAIC_SLEEP_PC,     SAUCER_PLANE_CLEAR_CALL_PC,
+    SAUCER_PLANE_SLEEP_PC,      SAUCER_LAST_MOSAIC_OFF_CALL_PC,
+    SAUCER_ENDS_PC};
 static const uint32_t TS_EXITS_TRACKER[] = {
     TRACKER_BEGIN_CALL_PC, TRACKER_SLEEP_PC, TRACKER_END_CALL_PC,
     PUFF_ALLOC_CALL_PC, PUFF_PICTURES_CALL_PC,
@@ -21978,6 +22002,7 @@ VBL_SHIM(vram_send_job)
 VBL_SHIM(mosaic_off_job)
 VBL_SHIM(mosaic_job)
 VBL_SHIM(boss_mosaic_job)
+VBL_SHIM(saucer_mosaic_job)
 VBL_SHIM(boss_shake_job)
 VBL_SHIM(snakeoid_shake_job)
 VBL_SHIM(boss_bg_clear_job)
@@ -37861,6 +37886,31 @@ static const CosimRoutine ROUTINES[] = {
         .cycles = 220,
     },
     {
+        .name = "saucer_mosaic_job",
+        .symbol = "$82:88F0",
+        .entry = SAUCER_MOSAIC_JOB_PC,
+        .ret_op = SAUCER_MOSAIC_JOB_RTL_PC,
+        .ret_kind = COSIM_RTL,
+        .run = shim_saucer_mosaic_job,
+        .accepts = accepts_vbl_job,
+        .hw = true,
+        .uncalled = true,
+        .cycles = 220,
+    },
+    {
+        // `mosaic_off_job` to the byte.
+        .name = "saucer_mosaic_off_job",
+        .symbol = "$82:8903",
+        .entry = SAUCER_MOSAIC_OFF_JOB_PC,
+        .ret_op = SAUCER_MOSAIC_OFF_JOB_RTL_PC,
+        .ret_kind = COSIM_RTL,
+        .run = shim_mosaic_off_job,
+        .accepts = accepts_vbl_job,
+        .hw = true,
+        .uncalled = true,
+        .cycles = 120,
+    },
+    {
         // `mosaic_off_job` to the byte.
         .name = "boss_mosaic_off_job",
         .symbol = "$82:9657",
@@ -38833,6 +38883,30 @@ static const CosimRoutine ROUTINES[] = {
         .name = "dr_tongue_blank",
         .symbol = "$83:C8F0",
         .entry = 0x83c8f0,
+        .uncalled = true,
+        .link = true,
+    },
+    // The saucer shot down: the `RTS` of its hatch shut, and where its
+    // colours come back to on the way to a shake. See
+    // `port/thread_stretches.h`.
+    {
+        .name = "saucer_hatch_shut_rts",
+        .symbol = "$82:84AB",
+        .entry = SAUCER_HATCH_SHUT_RTS_PC,
+        .uncalled = true,
+        .link = true,
+    },
+    {
+        .name = "saucer_own_colours_bra",
+        .symbol = "$82:885B",
+        .entry = SAUCER_OWN_COLOURS_BRA_PC,
+        .uncalled = true,
+        .link = true,
+    },
+    {
+        .name = "saucer_shake",
+        .symbol = "$82:886E",
+        .entry = SAUCER_SHAKE_CALL_PC,
         .uncalled = true,
         .link = true,
     },

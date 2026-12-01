@@ -241,6 +241,17 @@ void mosaic_job(Wram* w, PortCpu* c, HwTrace* t);
 #define BOSS_MOSAIC_OFF_JOB_RTL_PC 0x82965fu
 void boss_mosaic_job(Wram* w, PortCpu* c, HwTrace* t);
 
+// --- $82:88F0 saucer_mosaic_job ------------------------------------------------
+//
+// `boss_mosaic_job` to the byte, as the saucer dies
+// (`port/thread_stretches.h`): fifteen times, two frames apart. `$82:8903`
+// after it is `mosaic_off_job` to the byte.
+#define SAUCER_MOSAIC_JOB_PC 0x8288f0u
+#define SAUCER_MOSAIC_JOB_RTL_PC 0x828902u
+#define SAUCER_MOSAIC_OFF_JOB_PC 0x828903u
+#define SAUCER_MOSAIC_OFF_JOB_RTL_PC 0x82890bu
+void saucer_mosaic_job(Wram* w, PortCpu* c, HwTrace* t);
+
 // --- $82:882C mosaic_off_job ---------------------------------------------------
 //
 // The mosaic off, for every layer. `$82:8821` queues it, and it runs once:
