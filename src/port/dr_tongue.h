@@ -102,15 +102,16 @@
 // pop and is freed. Its handler (`$83:CC03`, `dr_tongue_shot_collide`) ends
 // it on a player's touch (ids 1, 5 and 6) or a player's shot.
 //
-// **Written as blocks**, as `port/giant_spider.h` is, and generated from the
-// listing as that was written by hand: a stretch begins where a call or a
-// sleep comes back and runs block after block until the next call the
-// harness makes, or the `RTL` or `JML`. Its own `JSR`s are made here, and an
-// `RTS` goes where the stack says; the state's is made only to the seven
-// states. A return to an address the thread does not know turns the stretch
-// down. It makes three calls itself, whose cost is known: the draws
-// (`rng_next`), whether the last picture has gone up (`$82:80E0`), and the
-// wide test.
+// **How it is written**, as `port/giant_spider.h` is: a stretch begins
+// where a call or a sleep comes back, and is a function named for what it
+// does from there, on to the next call the harness makes, or the `RTL` or
+// `JML`. Its own `JSR`s leave their returns on the stack as the ROM's do,
+// and where an `RTS` comes back to is checked; the state's is made only to
+// the seven states. A return to an address the thread does not know turns
+// the stretch down. A stop answers for the status byte and for the
+// registers the routine it calls reads, and no others. It makes three calls
+// itself, whose cost is known: the draws (`rng_next`), whether the last
+// picture has gone up (`$82:80E0`), and the wide test.
 //
 // Both threads run with data bank `$83`, their own.
 //
@@ -823,7 +824,15 @@ typedef struct {
   HwTrace trace;   // runs and branches taken, in order: it writes no register
   bool lost;       // a return to an address the thread does not know
   bool v_unknown;  // overflow is the wide test's, which it does not say
+  // The registers the routine it stopped for reads, which are all it answers
+  // for besides the status byte.
+  uint8_t reads;
 } DrTongueWork;
+
+#define DR_TONGUE_READS_A 0x01u
+#define DR_TONGUE_READS_X 0x02u
+#define DR_TONGUE_READS_Y 0x04u
+#define DR_TONGUE_READS_AXY 0x07u
 
 void dr_tongue_work_init(DrTongueWork* k);
 
