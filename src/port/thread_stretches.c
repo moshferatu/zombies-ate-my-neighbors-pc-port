@@ -219,9 +219,12 @@ bool thread_stretch_needs_met(const Wram* w, ThreadStretchNeeds needs,
     case TS_NEEDS_PLACE:
       return wram_r16(w, (uint16_t)(c->s + 1)) == MARTIAN_PLACE_RETURN;
     case TS_NEEDS_SQUARE:
+      // A pass told to end gives its place back, as the end does.
       return page(w, c, SQUARE_DP_HANDLER) == SQUARE_HANDLER &&
              wram_r16(w, W_SQUARE_PLAYERS) < 0x1f00 &&
-             wram_r16(w, W_SQUARE_PLAYERS + 2) < 0x1f00;
+             wram_r16(w, W_SQUARE_PLAYERS + 2) < 0x1f00 &&
+             (page(w, c, SQUARE_DP_DONE) == 0 ||
+              page(w, c, SQUARE_DP_SLOT_KEPT) <= WALK_SQUARES_LAST);
     case TS_NEEDS_FLYOFF_RECORD:
       return c->y < 0x1f00 && page(w, c, FLYOFF_DP_KIND) < 0x0100;
     case TS_NEEDS_FLYOFF:
@@ -1564,8 +1567,11 @@ static bool either_player(const Wram* w, PortCpu* c, ThreadStretchWork* k,
   return false;
 }
 
+static void square_ends(Wram* w, PortCpu* c, ThreadStretchWork* k);
+
 // `$82:F6F8`: the handler is called by `PEA : LDA $10 : DEC : PHA : RTS`,
-// and asks `$82:F593` whether the band is still held.
+// and asks `$82:F593` whether the band is still held. Held, but told to end
+// (`$0A`), it ends as `square_freed` does.
 void square_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, SQUARE_PASS_RETURN);
@@ -1597,7 +1603,7 @@ void square_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_SQUARE_DONE);
   if (c->a != 0) {
     PORT_COVER(square_done);
-    c->pc = SQUARE_DONE_PC;
+    square_ends(w, c, k);
     return;
   }
   PORT_COVER(square_held);
@@ -3011,6 +3017,12 @@ void square_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   pull16(w, c);
   ran(k, TS_SQUARE_FREED);
   ran(k, TS_SQUARE_DONE);
+  square_ends(w, c, k);
+}
+
+// `$82:F704`: its place among the five given back (`$82:F561`), and its
+// `RTL`. Shared by the pass that finds it told to end and by the end above.
+static void square_ends(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_SQUARE_SLOT_GIVEN);
   lda(c, page(w, c, SQUARE_DP_SLOT_KEPT));
   ldx(c, c->a);

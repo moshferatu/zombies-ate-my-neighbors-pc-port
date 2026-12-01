@@ -10585,7 +10585,7 @@ static const uint32_t TS_EXITS_MAIN[] = {
 // `spawner_wait` begins where that sleep comes back.
 static const uint32_t TS_EXITS_SPAWNER[] = {SPAWNER_SLEEP_PC};
 static const uint32_t TS_EXITS_SQUARE[] = {SQUARE_YIELD_PC, SQUARE_LEFT_PC,
-                                           SQUARE_DONE_PC};
+                                           SQUARE_END_PC};
 static const uint32_t TS_EXITS_FLYOFF[] = {FLYOFF_HANDLER_PC, FLYOFF_YIELD_PC,
                                            FLYOFF_FREE_PC};
 static const uint32_t TS_EXITS_BYSTANDER[] = {

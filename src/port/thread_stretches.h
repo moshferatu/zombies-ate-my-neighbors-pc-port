@@ -312,6 +312,11 @@
 // the square becomes the tile before it, and the thread ends and lets the
 // square go.
 //
+// Held, but with its page's `$0A` set, it ends at once and lets the square
+// go, showing nothing (`$82:F704`). The thread zeroes `$0A` as it begins and
+// only its own end counts it up, so it is something else telling it to end;
+// no session does.
+//
 // ## A bonus object flying off, `$82:E0B4`
 //
 // See `port/collide.h`: a player who picks up one of the four bonus objects
@@ -818,7 +823,7 @@ extern const WeedKind WEED_KINDS[WEED_KIND_COUNT];
 #define W_SQUARE_BOX_BOTTOM 0x003eu
 #define W_SQUARE_BOX_ID 0x0040u
 #define W_SQUARE_CELL 0x0028u          // where `blockmap_cell_ptr` leaves it
-#define SQUARE_DONE_PC 0x82f704u       // ...and after that, the end
+#define SQUARE_DONE_PC 0x82f704u       // its place given back, by either way
 #define SQUARE_BAND_CALL_PC 0xf6ebu    // `JSR $F6BA`
 #define SQUARE_HANDLER_CALL_PC 0xf6eeu // `JSR $F6AB`
 #define SQUARE_ASK_CALL_PC 0xf6b1u     // the handler: `JSR $F593`

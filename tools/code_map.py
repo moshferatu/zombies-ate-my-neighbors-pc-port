@@ -271,6 +271,28 @@ def load_registry(path):
     return rows
 
 
+# `--level`'s stub (`src/levelstart.h`): ten bytes the frontend writes into
+# the `$FF` pad at the end of bank $80, `LDA #room : STA $1F50 : JML`, on to
+# where the main thread's `JSL` at `$80:84BD` went. The traces are of the
+# stock ROM, but the game's sessions started on a bonus room run the stub, and
+# its port (`level_stub`) leaves from its `JML`: read as the pad, that is an
+# exit onto `$FF`, and the pad after it core code.
+LEVEL_STUB_OFF = 0x7F68
+LEVEL_STUB_LEN = 11
+LEVEL_DOOR_CALL_OFF = 0x4BD
+
+
+def with_level_stub(rom):
+    """The ROM as a game started with `--level` on a bonus room has it, the
+    stub's room left nought; or as it is, if the stub would not fit."""
+    pad = rom[LEVEL_STUB_OFF:LEVEL_STUB_OFF + LEVEL_STUB_LEN]
+    if len(pad) < LEVEL_STUB_LEN or set(pad) != {0xFF} or rom[LEVEL_DOOR_CALL_OFF] != 0x22:
+        return rom
+    stub = bytes([0xA9, 0, 0, 0x8D, 0x50, 0x1F, 0x5C]) + \
+        rom[LEVEL_DOOR_CALL_OFF + 1:LEVEL_DOOR_CALL_OFF + 4]
+    return rom[:LEVEL_STUB_OFF] + stub + rom[LEVEL_STUB_OFF + len(stub):]
+
+
 def dead_ends(rom, rows, leaves):
     """Each exit a row lists that no port goes on from: the instruction there
     is no row's entry, and is one the harness does not make, or a jump or call
@@ -952,7 +974,7 @@ def main():
     ap.add_argument('--list', help='write every stretch of core and guarded code here')
     args = ap.parse_args()
 
-    rom = open(args.rom, 'rb').read()
+    rom = with_level_stub(open(args.rom, 'rb').read())
     size = len(rom)
     lo, hi = (int(b, 16) for b in args.banks.split('-'))
 
