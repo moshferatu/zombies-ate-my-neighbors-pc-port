@@ -95,9 +95,13 @@
 // told, and the `WAI` it goes under on, and in its death a piece begun and
 // what it leaves put down. Most of those are inside routines
 // its states call, so a stretch that begins after one finds its way back by
-// the return addresses on the stack, as the ROM does. The calls it makes
-// itself are the ones whose cost is known to the cycle: a draw, the ground
-// tests, who is near, and a job taken out of the queue.
+// the return addresses on the stack, as the ROM does. Each routine is a
+// function named for what it does, which takes the values the ROM passes in
+// registers as arguments and hands back what it found; a stop answers for
+// the status byte and for the registers the routine it calls reads, and no
+// others. The calls it makes itself are the ones whose cost is known to the
+// cycle: a draw, the ground tests, who is near, and a job taken out of the
+// queue.
 //
 // Port code: libc only.
 
@@ -810,7 +814,15 @@ typedef struct {
   // where `$0000,Y` is with the record `$FFFF`: quicker than WRAM under
   // FastROM.
   uint16_t rom_bytes;
+  // The registers the routine it stopped for reads, which are all it answers
+  // for besides the status byte.
+  uint8_t reads;
 } SnakeoidWork;
+
+#define SNAKEOID_READS_A 0x01u
+#define SNAKEOID_READS_X 0x02u
+#define SNAKEOID_READS_Y 0x04u
+#define SNAKEOID_READS_AXY 0x07u
 
 // True if `state` is one of the two it can be in.
 bool snakeoid_state_known(uint16_t state);
