@@ -61,6 +61,11 @@
 // What else it goes on to do is the ROM's: `vampire_frame` says false for a
 // frame that gets there, having changed only the copy it was given.
 //
+// A frame answers for the status byte and for the registers the routine it
+// leaves for reads, and no others: A at a sleep or pictures, A and Y at the
+// puff's thread, and all three at the landing and the loop's end, which go
+// on in the ROM.
+//
 // Two leaves of it are entries of their own as well.
 //
 // `$82:E7C7` takes the way in A and moves the thing a pixel along it. Its
@@ -328,7 +333,15 @@ typedef struct {
   bool mapped;    // ...and the level's edge
   BoundsExit map_exit;
   int handlers_set;
+  // The registers the routine it left for reads, which are all it answers
+  // for besides the status byte.
+  uint8_t reads;
 } VampireWork;
+
+#define VAMPIRE_READS_A 0x01u
+#define VAMPIRE_READS_X 0x02u
+#define VAMPIRE_READS_Y 0x04u
+#define VAMPIRE_READS_AXY 0x07u
 
 // A frame of the thread, from the sleep's return to the next sleep or to
 // the end of the loop. False for a frame that goes on to something that is

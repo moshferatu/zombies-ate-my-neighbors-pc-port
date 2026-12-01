@@ -13683,6 +13683,9 @@ static void shim_vampire_frame(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   vampire_frame(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & VAMPIRE_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & VAMPIRE_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & VAMPIRE_READS_Y ? COSIM_REG_Y : 0));
   cosim_cost(vampire_cycles(&k, in));
 }
 
@@ -13721,6 +13724,9 @@ static void shim_vampire_struck_shown(Wram* w, const Rom* rom,
   cpu_from(in, &c);
   vampire_struck_shown(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & VAMPIRE_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & VAMPIRE_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & VAMPIRE_READS_Y ? COSIM_REG_Y : 0));
   cosim_cost(vampire_cycles(&k, in));
 }
 
