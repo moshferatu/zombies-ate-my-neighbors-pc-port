@@ -26190,6 +26190,9 @@ static void shim_snakeoid(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   snakeoid_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & SNAKEOID_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & SNAKEOID_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & SNAKEOID_READS_Y ? COSIM_REG_Y : 0));
   if (!k.v_known) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;
@@ -26420,6 +26423,9 @@ static void shim_frankenstein(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   frankenstein_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  // Every stop's next routine reads A alone, and X and Y are loaded again
+  // here before they are read: see `port/frankenstein.c`.
+  out->regs = COSIM_REG_A;
   if (!k.v_known) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;
@@ -26982,6 +26988,7 @@ static void cast_shim(Wram* w, const Rom* rom, const CosimRegs* in,
                        &screen_made, in->d);
   }
   cpu_to(&c, out);
+  if (k.only_a) out->regs = COSIM_REG_A;
   cosim_hw(&k.trace, costs, fetch_fast(in));
 }
 
@@ -27404,6 +27411,9 @@ static void shim_giant_spider(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   giant_spider_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & GIANT_SPIDER_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & GIANT_SPIDER_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & GIANT_SPIDER_READS_Y ? COSIM_REG_Y : 0));
   if (k.v_unknown) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;
@@ -27981,6 +27991,9 @@ static void shim_dr_tongue(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   dr_tongue_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & DR_TONGUE_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & DR_TONGUE_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & DR_TONGUE_READS_Y ? COSIM_REG_Y : 0));
   if (k.v_unknown) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;
