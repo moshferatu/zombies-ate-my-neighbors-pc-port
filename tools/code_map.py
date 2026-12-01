@@ -89,7 +89,9 @@ each return with every call to its routine: hand-overs each taken somewhere,
 in an order no session went.
 
 A row entered on the way a guard turns down is walked apart from the same row
-entered on the core: what that port leaves onto is guarded too.
+entered on the core: what that port leaves onto is guarded too. So is a row
+after a guarded one at the same entry, which the harness only tries when the
+one before it turns the call down.
 """
 
 import argparse
@@ -719,11 +721,14 @@ class Map:
         self.core_seen.add(key)
         rows = self.row_at.get(addr)
         if rows:
+            # The harness tries them in the registry's order, and the next only
+            # when one turns the call down: what follows a guarded row is
+            # entered on the way it declines.
             for r in rows:
                 self.enter(r, frame, cls)
-            if not all(r.guarded for r in rows):
-                return
-            cls = GUARDED
+                if not r.guarded:
+                    return
+                cls = min(cls, GUARDED)
         ins, m, x = self.instruction(addr, m, x)
         if ins is None:
             return
@@ -947,8 +952,12 @@ def walk(mp, orphans=None):
         if a in mp.starts:
             continue
         if a in mp.row_at:
+            cls = CORE
             for r in mp.row_at[a]:
-                mp.enter(r, None)
+                mp.enter(r, None, cls)
+                if not r.guarded:
+                    break
+                cls = GUARDED
         else:
             roots.append(a)
             m, x = mp.widths(a, 0, 0)
