@@ -19997,6 +19997,54 @@ static const uint32_t POSE_HANDLER_EXITS[] = {
     POSE_WEAPON_HIDDEN_RTS_PC, POSE_RECOIL_YIELD_PC,
     POSE_BAND_B_AIM_YIELD_PC,  POSE_PUNCH_SOUND_PC};
 
+// The trampoline's handlers, for a frame `player_frame` turns down: the ROM
+// then reaches them by the pose's computed `RTS`, as it does any other.
+POSE_SHIM(pose_bounce, POSE_HANDLER_BOUNCE)
+POSE_SHIM(pose_bounce_wait, POSE_HANDLER_BOUNCE_WAIT)
+POSE_SHIM(pose_bounce_up, POSE_HANDLER_BOUNCE_UP)
+POSE_SHIM(pose_bounce_top, POSE_HANDLER_BOUNCE_TOP)
+POSE_SHIM(pose_bounce_fall, POSE_HANDLER_BOUNCE_FALL)
+POSE_SHIM(pose_bounce_off, POSE_HANDLER_BOUNCE_OFF)
+
+// `$80:E2DA`, down beside the trampoline. While the timer runs it leaves by
+// its own `RTS`, and on getting up by wherever the pose it begins ends. In
+// the water it stops at the sound's `JSL`, as `player_frame` does, with
+// nothing pushed: A is the sound, after an `LDA #`.
+static const uint32_t POSE_BOUNCE_LANDED_EXITS[] = {
+    POSE_BOUNCE_LANDED_RTS_PC, POSE_SOAK_SOUND_PC,
+    POSE_STAND_RTS_PC,         POSE_WALK_BEGIN_RTS_PC,
+    POSE_WALK_RTS_PC,          POSE_WEAPON_SHOWN_RTS_PC,
+    POSE_WEAPON_HIDDEN_RTS_PC, POSE_RECOIL_YIELD_PC,
+    POSE_BAND_B_AIM_YIELD_PC,  POSE_PUNCH_SOUND_PC};
+
+static bool guard_pose_bounce_landed(Wram* scratch, const Rom* rom,
+                                     const CosimRegs* in) {
+  return pose_tried(pose_bounce_landed, pose_page_ok, scratch, rom, in);
+}
+
+static void shim_pose_bounce_landed(Wram* w, const Rom* rom,
+                                    const CosimRegs* in, CosimRegs* out) {
+  static PoseLog log;
+  log = (PoseLog){0};
+  pose_bounce_landed(w, rom, in->d, &log);
+  PoseBill b = {{0, 0, 0}, &log};
+  pose_bounce_landed_bill(&b);
+  // The bill ends with the `RTS` it leaves by, which the harness makes.
+  const bool at_rts =
+      log.sleep == POSE_AWAKE && !log.punch_begun && !log.soaked;
+  if (pose_told_priced(&log, in))
+    cosim_cost(pose_total(&b, in) + pose_calls(&log, rom, in) -
+               (at_rts ? cosim_run_cycles(&RUN_RTS, fetch_fast(in)) : 0));
+  if (log.waiting) log.ends_at = POSE_BOUNCE_LANDED_RTS_PC;
+  pose_leave(w, in, &log, out);
+  if (!log.soaked) return;
+  out->pc = POSE_SOAK_SOUND_PC;
+  out->a = POSE_SOAK_SOUND;
+  out->regs = COSIM_REG_A;
+  out->p &= (uint8_t)~(PORT_P_N | PORT_P_Z);
+  out->p_keep = 0;
+}
+
 // `$80:ED30`, the shot. It leaves by one of two `RTS`s, or by `JMP $DE96`
 // to weapon 5's pose, whose first two instructions are a sleep: the stretch
 // ends at that `JSL`, on the stack it began on.
@@ -36411,6 +36459,41 @@ static const CosimRoutine ROUTINES[] = {
                POSE_ARC_READY_RTS_PC),
     // ...and the one in the water.
     POSE_ENTRY(pose_swim, "$80:DCA2", POSE_SWIM_PC, POSE_SWIM_RTS_PC),
+    // ...and the trampoline's, for the frames the whole frame is turned down
+    // on. All but the last end at `$80:F300`'s `RTS`, or the stand's. The
+    // deepest go through `$80:F6B4`'s axes, a tile's bit 3 or the other
+    // player's place.
+#define POSE_BOUNCE_ENTRY(n, sym, pc, stack)                                 \
+    {                                                                        \
+        .name = #n,                                                          \
+        .symbol = sym,                                                       \
+        .entry = pc,                                                         \
+        .ret_op = POSE_SHOW_RTS_PC,                                          \
+        .ret_kind = COSIM_RTS,                                               \
+        .run = shim_##n,                                                     \
+        .supported = guard_##n,                                              \
+        .uncalled = true,                                                    \
+        .cycles = 1400,                                                      \
+        .stack_bytes = stack,                                                \
+    }
+    POSE_BOUNCE_ENTRY(pose_bounce, "$80:DFDA", POSE_BOUNCE_PC, 10),
+    POSE_BOUNCE_ENTRY(pose_bounce_wait, "$80:E035", POSE_BOUNCE_WAIT_PC, 16),
+    POSE_BOUNCE_ENTRY(pose_bounce_up, "$80:E0B1", POSE_BOUNCE_UP_PC, 2),
+    POSE_BOUNCE_ENTRY(pose_bounce_top, "$80:E0D0", POSE_BOUNCE_TOP_PC, 2),
+    POSE_BOUNCE_ENTRY(pose_bounce_fall, "$80:E106", POSE_BOUNCE_FALL_PC, 10),
+    POSE_BOUNCE_ENTRY(pose_bounce_off, "$80:E180", POSE_BOUNCE_OFF_PC, 2),
+    {
+        .name = "pose_bounce_landed",
+        .symbol = "$80:E2DA",
+        .entry = POSE_BOUNCE_LANDED_PC,
+        .run = shim_pose_bounce_landed,
+        .supported = guard_pose_bounce_landed,
+        COSIM_EXITS(POSE_BOUNCE_LANDED_EXITS),
+        .returns_on_entry_stack = true,
+        .uncalled = true,
+        .cycles = 400,
+        .stack_bytes = 26,
+    },
     // ...and two walks, for the frames the whole frame is turned down on.
     POSE_EXITS_ENTRY(pose_walk_band_b, "$80:D6B8", POSE_WALK_BAND_B_PC),
     POSE_EXITS_ENTRY(pose_walk_6c, "$80:D6DC", POSE_WALK_6C_PC),

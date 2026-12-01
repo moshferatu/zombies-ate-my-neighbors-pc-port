@@ -280,6 +280,19 @@
 
 #define POSE_SWIM_PC 0x80dca2u
 #define POSE_SWIM_RTS_PC 0x80dcc8u
+// The trampoline's, each an entry of its own for a frame `player_frame`
+// turns down. All but the last end at `$80:F300`'s `RTS`, or at one of the
+// standing pose's when they come down off it. The last leaves by its own
+// `RTS` while the timer runs, by the pose it begins on getting up, or at the
+// sound in the water (`POSE_SOAK_SOUND_PC`).
+#define POSE_BOUNCE_PC 0x80dfdau
+#define POSE_BOUNCE_WAIT_PC 0x80e035u
+#define POSE_BOUNCE_UP_PC 0x80e0b1u
+#define POSE_BOUNCE_TOP_PC 0x80e0d0u
+#define POSE_BOUNCE_FALL_PC 0x80e106u
+#define POSE_BOUNCE_OFF_PC 0x80e180u
+#define POSE_BOUNCE_LANDED_PC 0x80e2dau
+#define POSE_BOUNCE_LANDED_RTS_PC 0x80e314u
 #define POSE_WALK_BAND_B_PC 0x80d6b8u
 #define POSE_WALK_6C_PC 0x80d6dcu
 #define POSE_BEGIN_PC 0x80d4e9u
