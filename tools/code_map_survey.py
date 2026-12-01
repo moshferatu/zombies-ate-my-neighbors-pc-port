@@ -57,6 +57,12 @@ movie reaches, by a `--poke`:
     then not; touched by a player; and the doctor blinking and crying with
     the player too far.
 
+  * the flying saucer of level 21 shot down, its health poked below nought
+    under `level21.zmv`;
+  * what `tools/bot.py` played on each level, `movies/bot`: levels it
+    finished, and the ones it gave up on as far as it went, each with the
+    level and the pokes its movie's first lines name.
+
 Each is run twice: as the stock ROM under the tracer, and as the game with
 `--profile`.
 
@@ -73,6 +79,7 @@ the machine this was written on.
 """
 import argparse
 import concurrent.futures
+import glob
 import os
 import re
 import subprocess
@@ -347,6 +354,33 @@ def sessions():
     out.append(('tongue48_blink', 'fire-up.zmv', 4700,
                 kill48 + ['--poke', '1800+:1F52=0003', '--poke', '4300:130=0096',
                           '--poke', '4300:132=014A']))
+    # The flying saucer of level 21 shot down: its health, `$30` on its page
+    # `$0700`, below nought on one frame while it hunts. No movie kills it in
+    # the game, and its end (`$82:87C0`) is in no port.
+    out.append(('saucer_killed', 'level21.zmv', 7000, ['--poke', '5000:0730=FFFF']))
+    out += bot_sessions()
+    return out
+
+
+def bot_sessions():
+    """What `tools/bot.py` played, one movie a level, in `movies/bot`: its
+    first line names the level, and the lines after it the pokes a replay
+    wants (`note_pokes`). Each runs 600 frames past its last line."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(REPO, 'movies', 'bot', '*.zmv'))):
+        with open(path) as f:
+            lines = f.read().splitlines()
+        level = re.search(r'--level (\d+)', lines[0])
+        extra = ['--level', level.group(1)] if level else []
+        last = 0
+        for line in lines:
+            if line.startswith('# replay with:'):
+                extra += line[len('# replay with:'):].split()
+            elif line and line[0].isdigit():
+                last = int(line.split()[0])
+        name = os.path.splitext(os.path.basename(path))[0]
+        out.append(('bot_' + name, os.path.join('bot', os.path.basename(path)),
+                    last + 600, extra))
     return out
 
 

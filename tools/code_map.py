@@ -271,6 +271,50 @@ def load_registry(path):
     return rows
 
 
+def dead_ends(rom, rows, leaves):
+    """Each exit a row lists that no port goes on from: the instruction there
+    is no row's entry, and is one the harness does not make, or a jump or call
+    it makes to an address no row starts. The walk can miss these: it pairs a
+    port's return with every call of its routine, and so reaches the code past
+    an exit as some other port's. The flying saucer's end, `$82:87C0`, was one.
+    As (address, why, rows, whether the game saw a row leave there)."""
+    size = len(rom)
+    entries = {r.entry for r in rows}
+
+    def byte(a):
+        return rom[rom_off(a, size)]
+
+    def word(a):
+        return byte(a) | byte(a + 1) << 8
+
+    found = collections.defaultdict(lambda: [None, set(), False])
+    for r in rows:
+        for x in r.exits:
+            if x in entries:
+                continue
+            op, why = byte(x), None
+            if op in (0x20, 0x4C):
+                t = canon((x & 0xFF0000) | word(x + 1))
+                why = None if t in entries else '%s to %s, no row' % (
+                    'JSR' if op == 0x20 else 'JMP', fmt(t))
+            elif op in (0x22, 0x5C):
+                t = canon(word(x + 1) | byte(x + 3) << 16)
+                why = None if t in entries else '%s to %s, no row' % (
+                    'JSL' if op == 0x22 else 'JML', fmt(t))
+            elif op in HARNESS_MAKES:
+                continue  # a return, a branch or a WAI: where it goes is known as it runs
+            else:
+                why = '$%02X, an instruction for the 65816' % op
+            if why is None:
+                continue
+            f = found[x]
+            f[0] = why
+            f[1].add(r.name)
+            if leaves is not None and any(ex == x for ex, _ in leaves.get(r.entry, ())):
+                f[2] = True
+    return [(x, f[0], sorted(f[1]), f[2]) for x, f in sorted(found.items())]
+
+
 def load_symbols(path):
     names = {}
     if not os.path.exists(path):
@@ -1044,6 +1088,14 @@ def main():
         print('  Core, run by the stock ROM, and by a port every time in the game: %d '
               'instructions.' % len(sshort))
         print()
+
+    ends = dead_ends(rom, rows, leaves)
+    print('Exits onto code no port runs, where a game with no 65816 stops if a port '
+          'leaves there: %d.' % len(ends))
+    for addr, why, names, taken in ends:
+        print('  %s  %-6s %s  [%s]' % (fmt(addr), 'taken' if taken else 'never', why,
+                                       ', '.join(names)))
+    print()
 
     stretches = []
     for first, last in runs(mp.starts, {CORE, GUARDED}):
