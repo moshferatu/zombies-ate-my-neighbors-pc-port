@@ -41,12 +41,14 @@
 // with sound `$21`, then black. Then the record is cleared, and the thread
 // sleeps a random number of frames, up to 255.
 //
-// **Written as blocks**, as `port/level_end.h` is. A stretch begins where a
-// call or a sleep comes back to the screen, and runs block after block until
-// the next call the harness makes, a sleep, a `WAI` or the `RTL`. Its own
-// `JSR`s are made here, and an `RTS` goes where the stack says: to a block,
-// or, if the stack holds an address the screen does not know, the stretch is
-// turned down. The single `JSL`s between the first calls are links.
+// **How it is written.** A stretch begins where a call or a sleep comes back
+// to the screen, and is a function named for what the screen does from
+// there, on to the next call the harness makes, a sleep, a `WAI` or the
+// `RTL`. Its own `JSR`s leave their returns on the stack as the ROM's do, and
+// where an `RTS` comes back to is checked: an address the screen does not
+// know turns the stretch down. The single `JSL`s between the first calls are
+// links. At a sleep or a sound it answers for A alone, which is all the next
+// routine reads; elsewhere for A, X and Y as the ROM leaves them.
 //
 // The screen runs with the main thread's data bank, `$00`, so its tables are
 // read through the slow copy of the cartridge there. The colours' job has
@@ -338,6 +340,9 @@ typedef struct {
   HwStep steps[CAST_TRACE_STEPS];
   HwTrace trace;  // runs, branches taken and writes, in order
   bool lost;      // a return to an address the screen does not know
+  // It stopped where the next routine reads only A and the status byte: a
+  // sleep, or a sound.
+  bool only_a;
 } CastWork;
 
 void cast_work_init(CastWork* k);
