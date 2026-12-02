@@ -63,6 +63,10 @@
 typedef struct {
   uint16_t a, x;
   bool n, z, c;
+  // The low half carried, so the high half was added too. It is the one thing
+  // about the way through that X and the side do not already say, and the
+  // harness needs it to price the call.
+  bool high;
 } ScoreResult;
 
 // Credit `amount` — a BCD constant, `$0100` for a kill — to whichever player

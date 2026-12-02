@@ -83,6 +83,9 @@ bool boss_bg_queue_supported(const Wram* w, const Rom* rom) {
 void boss_bg_queue(Wram* w, const Rom* rom, BossBgRegs* out) {
   uint16_t src, bank, row_bytes, rows;
   figure_shape(w, rom, &src, &bank, &row_bytes, &rows);
+  out->bank = bank;
+  out->row_bytes = row_bytes;
+  out->rows = rows;
 
   wram_w16(w, BOSS_BG_DP_ROW_BYTES, row_bytes);
   wram_w16(w, BOSS_BG_DP_ROWS, rows);
@@ -115,6 +118,9 @@ bool boss_bg_queue_flip_supported(const Wram* w, const Rom* rom) {
 void boss_bg_queue_flip(Wram* w, const Rom* rom, BossBgRegs* out) {
   uint16_t src, bank, row_bytes, rows;
   figure_shape(w, rom, &src, &bank, &row_bytes, &rows);
+  out->bank = bank;
+  out->row_bytes = row_bytes;
+  out->rows = rows;
 
   wram_w16(w, BOSS_BG_DP_ROW_BYTES, row_bytes);
   wram_w16(w, BOSS_BG_DP_ROWS, rows);

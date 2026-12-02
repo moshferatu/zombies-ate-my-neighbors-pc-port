@@ -289,10 +289,26 @@ typedef PortStep (*CosimYieldShim)(Wram* w, const Rom* rom, const CosimRegs* in,
 // An `add` span is one 16-bit word. A plain span is replayed byte by byte and
 // only where the routine actually changed something, which is what leaves the
 // dispatcher's own zeroing of the *other* slots alone.
+//
+// A queue's slot table is a third kind, and `scan_from` says so. The ROM does
+// not store its job into a slot it chose when the routine began: the search
+// for a free one runs in the queue add at the very end, from `scan_from` down
+// in fours, taking the first slot whose word is zero, or slot 0 if none is.
+// An interrupt inside the routine may run a job and free a slot above the one
+// that was free when the port ran, and then the ROM's job lands in that one.
+// So a slot table's job is searched for again where the ROM searches -- `settle`
+// cycles before the budget runs out, the `LDY` that reads the slot it takes to
+// the end of the routine, less the instruction it leaves by -- and written
+// where the ROM writes it, at the end. A shim whose queue add is not the last
+// thing it does names the cycle instead, with `cosim_commit_decide`. The slot
+// the job lands in is what X says, when the routine returned the slot the
+// port took.
 typedef struct {
-  uint16_t at;   // WRAM offset
-  uint16_t len;  // bytes; 2 when `add`
-  bool add;      // ROM increments this word in place; otherwise it stores bytes
+  uint16_t at;        // WRAM offset
+  uint16_t len;       // bytes; 2 when `add`
+  bool add;           // ROM increments this word in place; otherwise it stores bytes
+  uint16_t scan_from; // a slot table: where the search for a free slot starts
+  uint16_t settle;    // ...and how long before the end it reads the one it takes
 } CosimCommitSpan;
 
 // Four is `boss_bg_queue_flip`, the widest commit in the registry: a BG DMA
@@ -606,6 +622,11 @@ void cosim_cost(int cycles);
 // as the cost, counted from the entry. A span no shim names this way is
 // written when the budget is spent. See `CosimRoutine::commit`.
 void cosim_commit_due(int span, int cycles);
+
+// ...and when a slot table's search reads the slot it takes, counted the same
+// way, for a routine whose queue add is not where it ends. See
+// `CosimCommitSpan::settle`.
+void cosim_commit_decide(int span, int cycles);
 
 // Cycles the core inserts for a DRAM refresh, once per scanline. It is the unit
 // a correct cost model's residual error comes in — see `model_refresh_exact`.

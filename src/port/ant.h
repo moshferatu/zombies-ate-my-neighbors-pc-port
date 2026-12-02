@@ -74,6 +74,7 @@
 #include <stdint.h>
 
 #include "assets/rom.h"
+#include "port/oam.h"
 #include "port/wram.h"
 
 // --- Direct page: the ant thread's own page ---
@@ -115,9 +116,19 @@
 // `CPY #$FFFF` — holding nothing.
 #define ANT_CARRY_NONE 0xffff
 
+// Which way `ant_anim` went, for the harness to price: the timer still
+// running, or a leg advanced and drawn plain or mirrored.
+typedef enum {
+  ANT_ANIM_HOLD,
+  ANT_ANIM_PLAIN,
+  ANT_ANIM_MIRROR,
+} AntAnimPath;
+
 typedef struct {
   uint16_t a, x, y;
   bool n, z, c;
+  bool carrying;     // `ant_place_carried` found something held and moved it
+  AntAnimPath anim;  // ...and the way through `ant_anim`, when that was the caller
 } AntCarryRegs;
 
 // `index` is A on entry, which is `$2C` — the facing doubled twice. It is also
@@ -251,9 +262,21 @@ void ant_anim(Wram* w, const Rom* rom, uint16_t dp, uint16_t in_x,
 // `$00D0` would take it away there anyway.
 #define ANT_SEEK_REACH_AT 0x81bb94u
 
+// Which way out it took, for the harness to price.
+typedef enum {
+  ANT_SEEK_PLAYER_ABOUT,  // far, and `player_in_range` found somebody
+  ANT_SEEK_GAVE_UP,       // ...or nobody: `INC $2A`
+  ANT_SEEK_DEAD_BAND,     // too far to chase, too near to leave
+  ANT_SEEK_HANDS_FULL,    // near, and holding something already
+  ANT_SEEK_CHASE,         // ...or not, and the chase installed
+} AntSeekPath;
+
 typedef struct {
   uint16_t a, x, y;
   bool n, z, c;
+  AntSeekPath path;
+  ActorNearestWork nearest;  // the `JSL actor_nearest`, which every path makes
+  PlayerPickRegs players;    // the `JSL player_in_range`, on the two far paths
 } AntSeekRegs;
 
 // `dp` is the thread's direct page. Nothing arrives in a register: the entry

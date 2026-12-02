@@ -47,6 +47,7 @@ bool score_add(Wram* w, const Rom* rom, bool second_side, uint16_t amount,
   // `$80:C7D9  BMI $C7E0 : LDA #$0000 / LDA #$0002`. The accumulator the caller
   // arrived with is thrown away immediately; only its sign is read.
   uint16_t side = second_side ? 2 : 0;
+  out->high = false;
 
   // `PHX : JSR $C7C2 : TAX`. The award spends the rest of the routine on the
   // stack, and X ends up holding the slot the search settled on — which is what
@@ -100,6 +101,7 @@ bool score_add(Wram* w, const Rom* rom, bool second_side, uint16_t amount,
   // `LDA #$0000 : ADC <slot+2> : STA <slot+2>` — the carry into the high half,
   // still in decimal mode, so the +1 is the carry itself.
   PORT_COVER(score_carry);
+  out->high = true;
   uint16_t hi = score_bcd_add16(0, wram_r16(w, at + 2), &carry);
   wram_w16(w, at + 2, hi);
   out->a = hi;

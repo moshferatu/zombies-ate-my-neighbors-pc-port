@@ -142,6 +142,9 @@
 typedef struct {
   uint16_t a, x, y;
   bool c;  // set: the vblank queue was full and the figure will not be drawn
+  // The figure's shape and where it was read from, which is what the two
+  // walks cost; the harness prices them from these.
+  uint16_t bank, row_bytes, rows;
 } BossBgRegs;
 
 // `$82:8014` -- append the figure at `[$28]` to the background DMA queue, one

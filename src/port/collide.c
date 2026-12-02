@@ -396,7 +396,8 @@ static void player_spawn_score(Wram* w, const Rom* rom, uint16_t dp,
 // than a call of its own — which is the whole reason it is ported here instead
 // of being named as a decline. Three guards, all of which return having written
 // nothing, and one store.
-static void player_state_tail(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
+static PlayerStateTail player_state_tail(Wram* w, uint16_t dp,
+                                         ActorHandlerRegs* r) {
   // `$80:DC09  LDA $52 : BPL $DC1D`. Still inside the invulnerability window
   // `ACTOR_DP_HURT_TIMER` counts, so nothing happens. Note the sense: the timer
   // has to have gone *negative* for anything below to run, which is the same
@@ -407,7 +408,7 @@ static void player_state_tail(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
   r->z = timer == 0;
   if (!(timer & 0x8000)) {
     PORT_COVER(state_tail_recovering);
-    return;
+    return PLAYER_TAIL_RECOVERING;
   }
 
   // `LDA $70 : BNE $DC1D`. Any state but zero declines — so between this and the
@@ -418,7 +419,7 @@ static void player_state_tail(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
   r->z = state == 0;
   if (state != 0) {
     PORT_COVER(state_tail_busy);
-    return;
+    return PLAYER_TAIL_BUSY;
   }
 
   // `LDA $10 : CMP #$FD72 : BEQ $DC1D`. A sentinel compare; see
@@ -430,7 +431,7 @@ static void player_state_tail(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
   r->z = diff == 0;
   if (word == PLAYER_STATE_TAIL_SENTINEL) {
     PORT_COVER(state_tail_sentinel);
-    return;
+    return PLAYER_TAIL_SENTINEL;
   }
 
   // `LDA #$DC1E : STA $28`. The one thing this routine can do: queue what the
@@ -440,6 +441,7 @@ static void player_state_tail(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
   r->a = PLAYER_STATE_TAIL_NEXT;
   r->n = (PLAYER_STATE_TAIL_NEXT & 0x8000) != 0;
   r->z = false;
+  return PLAYER_TAIL_QUEUED;
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +570,7 @@ bool player_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,
       // this table any input has ever reached — one call in the whole corpus.
       PORT_COVER(player_state_gate);
       uint16_t state = wram_r16(w, (uint32_t)dp + ACTOR_DP_STATE);
+      work->gate_state = state;
       r->a = state;
       if (state == PLAYER_STATE_IGNORE_A || state == PLAYER_STATE_IGNORE_B) {
         // `$80:F9BD  RTS`, with the flags of whichever `CMP` matched — and a
@@ -580,7 +583,7 @@ bool player_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,
       // `JMP $DC09`, not `JSR`: what follows is the rest of *this* call, so it
       // is ported here rather than declined. Flags on the way in are the second
       // `CMP`'s, and `$80:DC09` opens with an `LDA` that replaces them.
-      player_state_tail(w, dp, r);
+      work->tail = player_state_tail(w, dp, r);
       break;
     }
     case PLAYER_COLLIDE_QUEUE: {
@@ -590,6 +593,7 @@ bool player_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,
       // guards.
       PORT_COVER(player_queue_entry);
       uint16_t state = wram_r16(w, (uint32_t)dp + ACTOR_DP_STATE);
+      work->gate_state = state;
       r->a = state;
       if (state == PLAYER_STATE_IGNORE_A || state == PLAYER_STATE_IGNORE_B) {
         PORT_COVER(player_queue_ignored);
@@ -1645,6 +1649,7 @@ bool thread_call_handler_counted(Wram* w, const Rom* rom, uint16_t slot,
     // absence is the routine.
     served = shot_edaa_collide();
   } else if (entry == SHOT_F6A3_COLLIDE_ENTRY) {
+    work->f6a3_arg = arg;
     served = shot_f6a3_collide(w, dp, arg, &r);
   } else if (entry == ACTOR_F4EF_COLLIDE_ENTRY) {
     if (arg == F4EF_LATCH_P1 || arg == F4EF_LATCH_P2) work->f4ef_hit_by = arg;
@@ -1715,7 +1720,7 @@ bool thread_call_handler(Wram* w, const Rom* rom, uint16_t slot, uint16_t arg,
 // award when the parked id is zero, so an ant killed by something with no id
 // is worth nothing and still counts down. `DEC $2A` happens either way.
 static bool ant_death_award(Wram* w, const Rom* rom, uint16_t dp,
-                            ActorHandlerRegs* r) {
+                            ActorHandlerRegs* r, AntCollideWork* work) {
   uint16_t id = wram_r16(w, (uint32_t)dp + ANT_DP_HIT_ID);
   // `LDX #$0300 : LDA $20 : BEQ` — the award is in X before the guard is even
   // read, so the path that skips the payout still returns it, and A is the id.
@@ -1726,6 +1731,10 @@ static bool ant_death_award(Wram* w, const Rom* rom, uint16_t dp,
     ScoreResult score;
     if (!score_add(w, rom, (id & 0x8000) != 0, ANT_DEATH_AWARD, r->c, &score))
       return false;
+    work->blocks[MON_BLK_AWARD]++;
+    work->scored = true;
+    work->score_second = (id & 0x8000) != 0;
+    work->score = score;
     r->c = score.c;
     // `LDA $20 : AND #$8000 : ASL A : ROL A : ROL A : TAX` — bit 15 becomes 0 or
     // 2, the same doubled side index `score_add` searches with, and the counter
@@ -1762,6 +1771,7 @@ static bool ant_death_award(Wram* w, const Rom* rom, uint16_t dp,
     // refusal countable, and it is untaken: every ant that has died in the
     // corpus was killed by something carrying an id.
     PORT_COVER(ant_kill_free);
+    work->blocks[MON_BLK_AWARD_FREE]++;
   }
   // `$81:BC02  DEC $2A`, on both paths, and it is the last thing to set flags.
   uint16_t count = (uint16_t)(wram_r16(w, (uint32_t)dp + ANT_DP_COUNT) - 1);
@@ -1774,10 +1784,10 @@ static bool ant_death_award(Wram* w, const Rom* rom, uint16_t dp,
 // The death tail at `$81:C4DF`, shared by the negative-health path and by id
 // `$5E` reaching it without subtracting anything.
 static bool ant_die(Wram* w, const Rom* rom, uint16_t dp, uint16_t health,
-                    ActorHandlerRegs* r) {
+                    ActorHandlerRegs* r, AntCollideWork* work) {
   wram_w16(w, (uint32_t)dp + ANT_DP_HEALTH, health);
   wram_w16(w, (uint32_t)dp + ANT_DP_SCRATCH_7E, 0);
-  if (!ant_death_award(w, rom, dp, r)) return false;
+  if (!ant_death_award(w, rom, dp, r, work)) return false;
   r->c = true;  // `$81:C4E6  SEC : RTL` — parks the thread
   return true;
 }
@@ -1800,7 +1810,8 @@ static bool ant_collide_body(Wram* w, const Rom* rom, uint16_t dp,
                              uint16_t arg, ActorHandlerRegs* r,
                              uint32_t* unported, const AntCopy* copy,
                              AntCollideWork* work) {
-  memset(work->blocks, 0, sizeof work->blocks);
+  memset(work, 0, sizeof *work);
+  work->react = ANT_REACT_NONE;
   // `$81:C4A6  CMP #$005C : BCS`. Everything below a weapon shot is sorted by
   // two more comparisons into three outcomes, and two of those write nothing.
   if (arg < COLLIDE_ID_PLAYER) {
@@ -1914,7 +1925,7 @@ static bool ant_collide_body(Wram* w, const Rom* rom, uint16_t dp,
     // such: no input has produced id $5E.
     PORT_COVER(ant_fatal_id);
     work->blocks[MON_BLK_DEEP]++;
-    return ant_die(w, rom, dp, id, r);
+    return ant_die(w, rom, dp, id, r, work);
   }
 
   // `SEC : SBC #$005C : ASL A : TAX`, then `SEC : LDA $22 : SBC $818561,X` —
@@ -1926,8 +1937,8 @@ static bool ant_collide_body(Wram* w, const Rom* rom, uint16_t dp,
 
   if (left & 0x8000) {
     PORT_COVER(ant_died);
-    work->blocks[MON_BLK_DEEP]++;
-    return ant_die(w, rom, dp, left, r);
+    work->blocks[MON_BLK_DIED]++;
+    return ant_die(w, rom, dp, left, r, work);
   }
   if (left == health) {
     // `CMP $22 : BEQ $C50A`, the shared `CLC : RTL`. Not even the store happens.
@@ -1943,7 +1954,6 @@ static bool ant_collide_body(Wram* w, const Rom* rom, uint16_t dp,
   // `STA $22 : JML $81:BAB3` — it lived. The store happens *before* the jump, so
   // it belongs to this routine even though the reaction does not.
   PORT_COVER(ant_survived);
-  work->blocks[MON_BLK_DEEP]++;
   wram_w16(w, (uint32_t)dp + ANT_DP_HEALTH, left);
   if (copy->is_c440) {
     // ...and one stage earlier the jump is to `$81:8506` instead, which is a
@@ -1953,8 +1963,12 @@ static bool ant_collide_body(Wram* w, const Rom* rom, uint16_t dp,
     // `$0C00`. This is the only difference between the two copies that changes
     // what lands in WRAM.
     PORT_COVER(c440_survived);
-    return enemy_survived_react(w, dp, r);
+    work->blocks[MON_BLK_SURVIVED]++;
+    const bool served = enemy_survived_react(w, dp, r);
+    work->react = (uint8_t)(r->c ? HP_SURVIVED_SPLICED : HP_SURVIVED_ALREADY);
+    return served;
   }
+  work->blocks[MON_BLK_DEEP]++;
   return ant_survived_react(w, dp, r);
 }
 

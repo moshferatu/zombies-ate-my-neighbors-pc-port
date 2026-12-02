@@ -13,6 +13,7 @@ void ant_place_carried(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
   // reads back here, and they are the same three every time it fires.
   if (held == ANT_CARRY_NONE) {
     PORT_COVER(ant_empty_handed);
+    out->carrying = false;
     out->a = index;
     out->x = in_x;
     out->y = ANT_CARRY_NONE;
@@ -22,6 +23,7 @@ void ant_place_carried(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
     return;
   }
   PORT_COVER(ant_carrying);
+  out->carrying = true;
 
   const uint16_t ox = rom_word(rom, ANT_CARRY_TABLE + index);
   const uint16_t oy = rom_word(rom, ANT_CARRY_TABLE + index + 2);
@@ -54,6 +56,7 @@ void ant_anim(Wram* w, const Rom* rom, uint16_t dp, uint16_t in_x,
     // Still on this leg. `$2C` is whatever the last advancing frame left, which
     // is the whole of the one-frame lag the header describes.
     PORT_COVER(ant_anim_hold);
+    out->anim = ANT_ANIM_HOLD;
     ant_place_carried(w, rom, dp, wram_r16(w, (uint16_t)(dp + ANT_DP_FRAME_INDEX)),
                       in_x, out);
     return;
@@ -81,6 +84,8 @@ void ant_anim(Wram* w, const Rom* rom, uint16_t dp, uint16_t in_x,
     // West-facing: draw the east-facing metasprite mirrored, and return without
     // moving whatever is being carried.
     PORT_COVER(ant_anim_mirror);
+    out->anim = ANT_ANIM_MIRROR;
+    out->carrying = false;
     const uint16_t set = (uint16_t)(flags | ANT_FLIP_X);
     wram_w16(w, (uint16_t)(rec + ACTOR_FLAGS), set);
     out->a = set;
@@ -92,6 +97,7 @@ void ant_anim(Wram* w, const Rom* rom, uint16_t dp, uint16_t in_x,
     return;
   }
   PORT_COVER(ant_anim_plain);
+  out->anim = ANT_ANIM_PLAIN;
   wram_w16(w, (uint16_t)(rec + ACTOR_FLAGS), (uint16_t)(flags & ~ANT_FLIP_X));
 
   ant_place_carried(w, rom, dp, index, frame, out);
@@ -144,27 +150,29 @@ void ant_seek(Wram* w, const Rom* rom, uint16_t dp, AntSeekRegs* out) {
   const uint16_t x = wram_r16(w, (uint16_t)(dp + ANT_DP_X));
   const uint16_t y = wram_r16(w, (uint16_t)(dp + ANT_DP_Y));
   uint16_t dist = 0;
-  const uint16_t found = actor_nearest(w, x, y, &dist);
+  const uint16_t found = actor_nearest_counted(w, x, y, &dist, &out->nearest);
 
   // `CMP #$00D0 : BCS`. The far half is a different question of a different
   // population; see the header.
   if (dist >= ANT_SEEK_FAR) {
     PORT_COVER(ant_board_far);
-    PlayerPickRegs p;
-    player_in_range(w, rom_word(rom, ANT_SEEK_REACH_AT), x, y, &p);
+    PlayerPickRegs* p = &out->players;
+    player_in_range(w, rom_word(rom, ANT_SEEK_REACH_AT), x, y, p);
 
-    out->y = p.y;
-    out->c = p.c;
-    if (p.a != 0) {
+    out->y = p->y;
+    out->c = p->c;
+    if (p->a != 0) {
       // `TAX : BNE`. Somebody is still about, so nothing happens at all.
       PORT_COVER(ant_player_about);
-      out->a = p.a;
-      out->x = p.a;
-      out->n = (p.a & 0x8000u) != 0;
+      out->path = ANT_SEEK_PLAYER_ABOUT;
+      out->a = p->a;
+      out->x = p->a;
+      out->n = (p->a & 0x8000u) != 0;
       out->z = false;
       return;
     }
     PORT_COVER(ant_gives_up);
+    out->path = ANT_SEEK_GAVE_UP;
     const uint16_t leave =
         (uint16_t)(wram_r16(w, (uint16_t)(dp + ANT_DP_LEAVE)) + 1);
     wram_w16(w, (uint16_t)(dp + ANT_DP_LEAVE), leave);
@@ -181,6 +189,7 @@ void ant_seek(Wram* w, const Rom* rom, uint16_t dp, AntSeekRegs* out) {
   // `CMP #$00B4 : BCS`. The dead band: too far to chase, too near to leave.
   if (dist >= ANT_SEEK_NEAR) {
     PORT_COVER(ant_dead_band);
+    out->path = ANT_SEEK_DEAD_BAND;
     out->a = dist;
     out->n = ((uint16_t)(dist - ANT_SEEK_NEAR) & 0x8000u) != 0;
     out->z = dist == ANT_SEEK_NEAR;
@@ -192,6 +201,7 @@ void ant_seek(Wram* w, const Rom* rom, uint16_t dp, AntSeekRegs* out) {
   const uint16_t kind = wram_r16(w, (uint16_t)(dp + ANT_DP_HELD_KIND));
   if (kind != 0) {
     PORT_COVER(ant_hands_full);
+    out->path = ANT_SEEK_HANDS_FULL;
     out->a = kind;
     out->n = (kind & 0x8000u) != 0;
     out->z = false;
@@ -199,6 +209,7 @@ void ant_seek(Wram* w, const Rom* rom, uint16_t dp, AntSeekRegs* out) {
     return;
   }
   PORT_COVER(ant_hands_free);
+  out->path = ANT_SEEK_CHASE;
 
   wram_w16(w, (uint16_t)(dp + ANT_DP_TARGET), found);
   wram_w16(w, (uint16_t)(dp + ANT_DP_STATE), ANT_STATE_CHASE);

@@ -103,6 +103,13 @@ typedef struct {
   uint8_t now[COSIM_MAX_COMMIT][COSIM_COMMIT_BYTES];   // ...and after
   int due[COSIM_MAX_COMMIT];  // the cycle each is written at, or -1: the end
   bool sent[COSIM_MAX_COMMIT];
+  // When a slot table's search reads the slot it takes, in cycles into the
+  // budget, and the slot it found then; -1 for each until it is known.
+  int decide[COSIM_MAX_COMMIT];
+  int slot_to[COSIM_MAX_COMMIT];
+  // A slot table's job that landed somewhere other than where the port put
+  // it: the slot the port took, and the one it went to. -1 when none moved.
+  int moved_from, moved_to;
 } CosimCommit;
 
 typedef struct {
@@ -1315,6 +1322,12 @@ void cosim_commit_due(int span, int cycles) {
   if (span >= 0 && span < COSIM_MAX_COMMIT) g_commit_due[span] = cycles;
 }
 
+static int g_commit_decide[COSIM_MAX_COMMIT];
+
+void cosim_commit_decide(int span, int cycles) {
+  if (span >= 0 && span < COSIM_MAX_COMMIT) g_commit_decide[span] = cycles;
+}
+
 // Compare a reported cost against what the ROM's own instructions really took.
 // See `cosim_cost` for why a right answer here is a multiple of 40 rather than
 // zero, and `CosimStat::model_hdma` for when it is neither.
@@ -2028,10 +2041,14 @@ static void commit_capture(const Cosim* c, const CosimRoutine* r,
                            CosimCommit* k) {
   k->count = r->commit_count;
   k->span = r->commit;
+  k->moved_from = -1;
+  k->moved_to = -1;
   for (int i = 0; i < k->count; i++) {
     memcpy(k->was[i], c->snes->ram + k->span[i].at, k->span[i].len);
     k->sent[i] = false;
+    k->slot_to[i] = -1;
     g_commit_due[i] = -1;
+    g_commit_decide[i] = -1;
   }
 }
 
@@ -2044,6 +2061,7 @@ static void commit_capture(const Cosim* c, const CosimRoutine* r,
 static void commit_hold(Cosim* c, CosimCommit* k) {
   for (int i = 0; i < k->count; i++) {
     k->due[i] = g_commit_due[i];
+    k->decide[i] = g_commit_decide[i];
     uint8_t* at = c->snes->ram + k->span[i].at;
     memcpy(k->now[i], at, k->span[i].len);
     memcpy(at, k->was[i], k->span[i].len);
@@ -2059,6 +2077,51 @@ static void commit_hold(Cosim* c, CosimCommit* k) {
 // all of it would undo the handler's own writes to the bytes the routine never
 // touched -- `$80:8408` zeroes the slots it dispatched, and those are somebody
 // else's jobs.
+// A slot table's job, searched for again: the one four-byte slot the port
+// filled that was free before it ran, put where the ROM's search would put it
+// now. False when the port's change was not that shape, and then the bytes are
+// replayed as they are for any other span.
+static int slot_job(const CosimCommit* k, int i) {
+  const CosimCommitSpan* sp = &k->span[i];
+  int job = -1;
+  for (int o = 0; o + 4 <= sp->len; o += 4) {
+    if (!memcmp(k->now[i] + o, k->was[i] + o, 4)) continue;
+    if (job >= 0 || k->was[i][o] || k->was[i][o + 1]) return -1;
+    job = o;
+  }
+  return job;
+}
+
+// The ROM's search, on WRAM as it stands: the first zero word from
+// `scan_from` down in fours, or slot 0.
+static int slot_search(const Cosim* c, const CosimCommitSpan* sp) {
+  const Wram* w = (const Wram*)c->snes->ram;
+  for (int x = sp->scan_from; x != 0; x -= 4)
+    if (wram_r16(w, (uint32_t)sp->at + (uint32_t)x) == 0) return x;
+  return 0;
+}
+
+// The slot spans whose search falls due by `spent` cycles into the budget.
+static void commit_decide_due(Cosim* c, CosimCommit* k, int spent) {
+  for (int i = 0; i < k->count; i++)
+    if (k->span[i].scan_from && !k->sent[i] && k->slot_to[i] < 0 &&
+        k->decide[i] >= 0 && k->decide[i] <= spent)
+      k->slot_to[i] = slot_search(c, &k->span[i]);
+}
+
+static bool commit_slot(Cosim* c, CosimCommit* k, int i) {
+  const CosimCommitSpan* sp = &k->span[i];
+  const int job = slot_job(k, i);
+  if (job < 0) return false;
+  const int to = k->slot_to[i] >= 0 ? k->slot_to[i] : slot_search(c, sp);
+  memcpy(c->snes->ram + sp->at + to, k->now[i] + job, 4);
+  if (to != job) {
+    k->moved_from = job;
+    k->moved_to = to;
+  }
+  return true;
+}
+
 static void commit_publish_one(Cosim* c, CosimCommit* k, int i) {
   Wram* w = (Wram*)c->snes->ram;
   const CosimCommitSpan* sp = &k->span[i];
@@ -2067,6 +2130,7 @@ static void commit_publish_one(Cosim* c, CosimCommit* k, int i) {
     wram_w16(w, sp->at, (uint16_t)(wram_r16(w, sp->at) + k->delta[i]));
     return;
   }
+  if (sp->scan_from && commit_slot(c, k, i)) return;
   for (uint16_t o = 0; o < sp->len; o++)
     if (k->now[i][o] != k->was[i][o]) c->snes->ram[sp->at + o] = k->now[i][o];
 }
@@ -2079,6 +2143,7 @@ static void commit_publish(Cosim* c, CosimCommit* k) {
 
 // The spans due by `spent` cycles into the budget (`cosim_commit_due`).
 static void commit_publish_due(Cosim* c, CosimCommit* k, int spent) {
+  commit_decide_due(c, k, spent);
   for (int i = 0; i < k->count; i++)
     if (!k->sent[i] && k->due[i] >= 0 && k->due[i] <= spent)
       commit_publish_one(c, k, i);
@@ -2088,10 +2153,14 @@ static void commit_publish_due(Cosim* c, CosimCommit* k, int spent) {
 // waiting.
 static int commit_next_due(const CosimCommit* k, int spent) {
   int next = -1;
-  for (int i = 0; i < k->count; i++)
+  for (int i = 0; i < k->count; i++) {
     if (!k->sent[i] && k->due[i] >= 0 &&
         (next < 0 || k->due[i] - spent < next))
       next = k->due[i] - spent;
+    if (k->span[i].scan_from && !k->sent[i] && k->slot_to[i] < 0 &&
+        k->decide[i] > spent && (next < 0 || k->decide[i] - spent < next))
+      next = k->decide[i] - spent;
+  }
   return next;
 }
 
@@ -2328,6 +2397,9 @@ static bool burn_spend(Cosim* c) {
     return false;
   }
   commit_publish(c, &b->commit);
+  // The job went to another slot, so the slot the routine hands back does too.
+  if (b->commit.moved_from >= 0 && b->out.x == (uint16_t)b->commit.moved_from)
+    b->out.x = (uint16_t)b->commit.moved_to;
   // The budget ended on an instruction, and its poll saw an interrupt: it is
   // taken before the instruction the routine leaves by. See `leave`.
   if (b->polled && b->latched) c->snes->cpu->intWanted = true;
@@ -2365,6 +2437,13 @@ static void burn_begin(Cosim* c, const CosimRoutine* r, const CosimRegs* out,
   b->jump = jump;
   burn_take_events(b);
   burn_plan(c, r, tail, &b->left, &b->piece);
+  // A slot table's search, where the shim did not name it: `settle` before
+  // the budget runs out.
+  for (int i = 0; i < b->commit.count; i++)
+    if (b->commit.span[i].scan_from && b->commit.decide[i] < 0) {
+      const int at = b->left - b->commit.span[i].settle;
+      b->commit.decide[i] = at > 0 ? at : 0;
+    }
   burn_spend(c);
 }
 

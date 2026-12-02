@@ -73,6 +73,7 @@
 #include <stdint.h>
 
 #include "assets/rom.h"
+#include "port/score.h"
 #include "port/wram.h"
 
 // --- A thread's direct page: the fields the collision handlers touch ---------
@@ -601,8 +602,20 @@ typedef enum {
   PLAYER_BLOCK_COUNT,
 } PlayerCollideBlock;
 
+// Which of `$80:DC09`'s four ways out a state gate's tail took.
+typedef enum {
+  PLAYER_TAIL_RECOVERING,  // `LDA $52 : BPL` taken: still in the hurt window
+  PLAYER_TAIL_BUSY,        // `LDA $70 : BNE` taken: a state but zero
+  PLAYER_TAIL_SENTINEL,    // `CMP #$FD72 : BEQ` taken
+  PLAYER_TAIL_QUEUED,      // ...or not, and `$80:DC1E` queued
+} PlayerStateTail;
+
 typedef struct {
   uint16_t blocks[PLAYER_BLOCK_COUNT];
+  // For the two state gates, `$80:F9AE` and `$80:F9BE`: the state they
+  // compared, and for the first, where `$80:DC09` let it go.
+  uint16_t gate_state;
+  PlayerStateTail tail;
   // The address `$80:F803  JSR ($F808,X)` went to, or 0 when the id was out of
   // range and the table was never read. The cost model switches on it the same
   // way `ThreadCallWork::entry` does one level up, and for the same reason:
@@ -1199,12 +1212,24 @@ typedef enum {
   MON_BLK_TAKE,         // the theft, latching $42
   MON_BLK_TAKE_ALT,     // ...and the same latching $46, which costs one more load
   MON_BLK_NO_DAMAGE,    // $81:C4D7 BEQ taken: the subtraction took nothing off
-  MON_BLK_DEEP,         // $5D, $5E, a death or a survival: not priced here
+  MON_BLK_SURVIVED,     // $81:C440's survivor, to its `JML $81:8506`
+  MON_BLK_DIED,         // a hit that took its last health, `$81:BBEB` aside
+  MON_BLK_AWARD,        // $81:BBEB paying out, `score_add` aside
+  MON_BLK_AWARD_FREE,   // ...or killed by nothing with an id, and paying nothing
+  MON_BLK_DEEP,         // $5D, $5E, or $81:C4A6's survivor: not priced here
   ANT_BLOCK_COUNT,
 } AntCollideBlock;
 
+// What `$81:C440`'s survivor met at `$81:8506`, which is priced where the
+// short handlers' pieces are; `ANT_REACT_NONE` when it went nowhere near it.
+#define ANT_REACT_NONE 0xff
+
 typedef struct {
   uint16_t blocks[ANT_BLOCK_COUNT];
+  uint8_t react;              // a `HandlerPiece`, or ANT_REACT_NONE
+  bool scored;                // `score_add` ran, and these say which way
+  bool score_second;          // ...for the second side
+  ScoreResult score;
 } AntCollideWork;
 
 bool ant_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,
@@ -2774,6 +2799,8 @@ typedef struct {
   bool b592_ended;
   // `$82:F4EF`'s: the player's id it latched, `$05` or `$06`, or nought.
   uint16_t f4ef_hit_by;
+  // `$81:F6A3`'s: the id it was handed, which is all its cost depends on.
+  uint16_t f6a3_arg;
   // `$80:DB96`'s, the wanderer's: which way it left.
   uint8_t wanderer_exit;
   // `$81:CDDE`'s: which way it left.

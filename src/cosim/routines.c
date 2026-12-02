@@ -256,9 +256,19 @@ static void shim_sprite_cache_age(Wram* w, const Rom* rom, const CosimRegs* in,
 // $80:8398  thread_tick_waits — no arguments
 // ---------------------------------------------------------------------------
 
+// What the walk costs, priced from the slots before it steps them: the same
+// loop the scheduler runs in line, so the same runs `SCHED_COST` has for it,
+// less the `JSR` in front and the `LDX #$0000` behind that are the scheduler's
+// own.
+static int tick_waits_cycles(const Wram* w, bool fast);
+
 static void shim_thread_tick_waits(Wram* w, const Rom* rom, const CosimRegs* in,
                                    CosimRegs* out) {
   (void)rom;
+  // `LDA $1180,X` reaches the waits through the data bank, which costs the
+  // same 8 a byte through every bank that mirrors low WRAM.
+  if (in->db < 0x40 || (in->db >= 0x80 && in->db < 0xc0))
+    cosim_cost(tick_waits_cycles(w, in->fastrom));
   thread_tick_waits(w);
 
   // A holds whatever the last iteration — slot 0 — left there, and each of the
@@ -896,6 +906,37 @@ static const CosimRun PLAYER_TARGET_NOP = {40, 1};
 // Returns false when the id dispatched to a jump-table entry with no table
 // here. Ten of the seventeen targets are ported and two are priced, so this
 // declines on more calls than it serves for now — see `docs/cosim.md`.
+// `$80:F9AE` and `$80:F9BE` open the same way: `LDA $70 : CMP #$0002 : BEQ :
+// CMP #$0004 : BEQ`, to an `RTS` when either matches. Past them the first
+// jumps to `$80:DC09` and the second stores its own `$80:F9D0` and returns.
+static const CosimRun GATE_STATE_FIRST = {28 + 18 + 18 + 40, 8, 1};
+static const CosimRun GATE_STATE_SECOND = {28 + 18 + 12 + 18 + 18 + 40, 13, 1};
+static const CosimRun GATE_TO_TAIL = {28 + 18 + 12 + 18 + 12 + 18, 15, 1};
+static const CosimRun GATE_QUEUED = {28 + 18 + 12 + 18 + 12 + 18 + 28 + 40, 18, 2};
+// ...and `$80:DC09` to its `RTS`, by the way it left. See `PlayerStateTail`.
+static const CosimRun STATE_TAIL[] = {
+    [PLAYER_TAIL_RECOVERING] = {28 + 18 + 40, 5, 1},
+    [PLAYER_TAIL_BUSY] = {28 + 12 + 28 + 18 + 40, 9, 2},
+    [PLAYER_TAIL_SENTINEL] = {28 + 12 + 28 + 12 + 28 + 18 + 18 + 40, 16, 3},
+    [PLAYER_TAIL_QUEUED] = {28 + 12 + 28 + 12 + 28 + 18 + 12 + 18 + 28 + 40, 21, 4},
+};
+
+static int gate_cycles(const PlayerCollideWork* k, bool queue, bool fast,
+                       bool dp_unaligned) {
+  const CosimRun* run;
+  if (k->gate_state == PLAYER_STATE_IGNORE_A) {
+    run = &GATE_STATE_FIRST;
+  } else if (k->gate_state == PLAYER_STATE_IGNORE_B) {
+    run = &GATE_STATE_SECOND;
+  } else if (queue) {
+    run = &GATE_QUEUED;
+  } else {
+    return cosim_run_cycles_dp(&GATE_TO_TAIL, fast, dp_unaligned) +
+           cosim_run_cycles_dp(&STATE_TAIL[k->tail], fast, dp_unaligned);
+  }
+  return cosim_run_cycles_dp(run, fast, dp_unaligned);
+}
+
 static bool player_cycles(const PlayerCollideWork* k, bool fast,
                           bool dp_unaligned, int* out) {
   int cycles = 0;
@@ -913,6 +954,12 @@ static bool player_cycles(const PlayerCollideWork* k, bool fast,
       break;
     case PLAYER_COLLIDE_HURT:
       cycles += hurt_cycles(k->hurt, fast, dp_unaligned);
+      break;
+    case PLAYER_COLLIDE_STATE_GATE:
+      cycles += gate_cycles(k, false, fast, dp_unaligned);
+      break;
+    case PLAYER_COLLIDE_QUEUE:
+      cycles += gate_cycles(k, true, fast, dp_unaligned);
       break;
     default:
       return false;
@@ -1889,10 +1936,25 @@ static void shim_actor_step_bearing(Wram* w, const Rom* rom, const CosimRegs* in
 // V is not claimed by either. On `$81:C00B`'s working path it is a coordinate
 // addition's overflow, on its guard path it is the caller's own, and the walk
 // above never touches it; the one caller in the ROM reads none of the four.
+// What `$81:C00B` costs, by whether it held anything: `LDY $28 : CPY #$FFFF :
+// BEQ` taken to the `RTS`, or not, and the two `CLC : ADC` table reads and
+// stores. The table is read through the data bank, which the creature's thread
+// leaves on its own code's bank.
+static const CosimRun ANT_CARRY_EMPTY = {28 + 18 + 18 + 40, 8, 1};
+static const CosimRun ANT_CARRY_MOVED = {
+    28 + 18 + 12 + 12 + 28 + 12 + 36 + 40 + 28 + 12 + 36 + 40 + 40, 31, 3};
+
+static int ant_carry_cycles(const AntCarryRegs* r, bool fast,
+                            bool unaligned) {
+  return cosim_run_cycles_dp(r->carrying ? &ANT_CARRY_MOVED : &ANT_CARRY_EMPTY,
+                             fast, unaligned);
+}
+
 static void shim_ant_place_carried(Wram* w, const Rom* rom,
                                    const CosimRegs* in, CosimRegs* out) {
   AntCarryRegs r;
   ant_place_carried(w, rom, in->d, in->a, in->x, &r);
+  cosim_cost(ant_carry_cycles(&r, in->fastrom, (in->d & 0xff) != 0));
   out->a = r.a;
   out->x = r.x;
   out->y = r.y;
@@ -1902,10 +1964,33 @@ static void shim_ant_place_carried(Wram* w, const Rom* rom,
   out->flags = COSIM_FLAG_N | COSIM_FLAG_Z | COSIM_FLAG_C;
 }
 
+// ...and `$81:C16B`'s own, by its way through. Each advance runs the same
+// `DEC $1E : BPL` not taken, the leg, the frame and `CPX #$0030` first; the
+// plain one clears the flip and joins the hold's `LDA $2C : JSR $C00B : RTS`,
+// and the mirrored one sets it and returns without the `JSR`.
+static const CosimRun ANT_ANIM_HOLD_RUN = {50 + 18 + 28 + 40 + 40, 10, 2};
+static const CosimRun ANT_ANIM_ADVANCE = {50 + 12 + 316 + 116, 45, 8};
+static const CosimRun ANT_ANIM_PLAIN_RUN = {12 + 40 + 18 + 40 + 28 + 40 + 40, 17, 1};
+static const CosimRun ANT_ANIM_MIRROR_RUN = {18 + 40 + 18 + 40 + 40, 12, 0};
+
+static int ant_anim_cycles(const AntAnimRegs* r, const CosimRegs* in) {
+  const bool fast = in->fastrom;
+  const bool unaligned = (in->d & 0xff) != 0;
+  if (r->anim == ANT_ANIM_HOLD)
+    return cosim_run_cycles_dp(&ANT_ANIM_HOLD_RUN, fast, unaligned) +
+           ant_carry_cycles(r, fast, unaligned);
+  int cycles = cosim_run_cycles_dp(&ANT_ANIM_ADVANCE, fast, unaligned);
+  if (r->anim == ANT_ANIM_MIRROR)
+    return cycles + cosim_run_cycles_dp(&ANT_ANIM_MIRROR_RUN, fast, unaligned);
+  return cycles + cosim_run_cycles_dp(&ANT_ANIM_PLAIN_RUN, fast, unaligned) +
+         ant_carry_cycles(r, fast, unaligned);
+}
+
 static void shim_ant_anim(Wram* w, const Rom* rom, const CosimRegs* in,
                           CosimRegs* out) {
   AntAnimRegs r;
   ant_anim(w, rom, in->d, in->x, &r);
+  cosim_cost(ant_anim_cycles(&r, in));
   out->a = r.a;
   out->x = r.x;
   out->y = r.y;
@@ -1929,10 +2014,45 @@ static void shim_ant_anim(Wram* w, const Rom* rom, const CosimRegs* in,
 // like either routine's last instruction. `ret_op` decides where a *substituted*
 // call is sent, not how a returning one is recognised, so any `RTS` inside the
 // routine does the job; see `port/ant.h`.
+// What `$81:BB75` costs of its own, by the way out, with the `JSL` it always
+// makes in the head and the second on the far paths; the callees are priced by
+// their own models. The chase runs out through `JMP $BEDA : JMP $BEDD : LDA
+// #$BEE3 : STA $12 : RTS`.
+static int nearest_cycles(const ActorNearestWork* k, bool fast);
+static int player_in_range_cycles(const PlayerPickRegs* r, bool fast);
+
+static const CosimRun ANT_SEEK_HEAD = {28 + 28 + 28 + 54, 10, 3};
+static const CosimRun ANT_SEEK_PATH[] = {
+    // `CMP #$00D0 : BCS` taken, `LDA #$00D0 : LDX $0A : LDY $0C : JSL`, `TAX`,
+    // and then `BNE` taken to the `RTS`...
+    [ANT_SEEK_PLAYER_ABOUT] = {36 + 128 + 12 + 18 + 40, 5 + 11 + 1 + 2 + 1, 2},
+    // ...or not, and `INC $2A : RTS`.
+    [ANT_SEEK_GAVE_UP] = {36 + 128 + 12 + 12 + 50 + 40, 5 + 11 + 1 + 2 + 2 + 1, 3},
+    // `CMP #$00D0 : BCS` not taken, `CMP #$00B4 : BCS` taken to the `RTS`.
+    [ANT_SEEK_DEAD_BAND] = {48 + 18 + 40, 8 + 2 + 1, 0},
+    // ...not taken, `LDA $26 : BNE` taken to it.
+    [ANT_SEEK_HANDS_FULL] = {48 + 12 + 28 + 18 + 40, 8 + 2 + 2 + 2 + 1, 1},
+    // ...not taken, `STX $24` and the two jumps to the stub.
+    [ANT_SEEK_CHASE] = {48 + 12 + 28 + 12 + 28 + 18 + 18 + 18 + 28 + 40,
+                        8 + 2 + 2 + 2 + 2 + 3 + 3 + 3 + 2 + 1, 3},
+};
+
+static int ant_seek_cycles(const AntSeekRegs* r, const CosimRegs* in) {
+  const bool fast = in->fastrom;
+  const bool unaligned = (in->d & 0xff) != 0;
+  int cycles = cosim_run_cycles_dp(&ANT_SEEK_HEAD, fast, unaligned) +
+               cosim_run_cycles_dp(&ANT_SEEK_PATH[r->path], fast, unaligned) +
+               nearest_cycles(&r->nearest, fast);
+  if (r->path == ANT_SEEK_PLAYER_ABOUT || r->path == ANT_SEEK_GAVE_UP)
+    cycles += player_in_range_cycles(&r->players, fast);
+  return cycles;
+}
+
 static void shim_ant_seek(Wram* w, const Rom* rom, const CosimRegs* in,
                           CosimRegs* out) {
   AntSeekRegs r;
   ant_seek(w, rom, in->d, &r);
+  cosim_cost(ant_seek_cycles(&r, in));
   out->a = r.a;
   out->x = r.x;
   out->y = r.y;
@@ -2086,6 +2206,49 @@ static bool guard_ant_collide(Wram* scratch, const Rom* rom,
   return false;
 }
 
+// What `$80:C7D9 score_add` costs. It falls into four runs: the side from the
+// `BMI`, the search `$80:C7C2` makes for the slot that side owns, the `JMP
+// ($C819,X)` around it, and the adder the table sends it to. The two slots'
+// adders are the same eleven instructions four bytes apart, so they cost the
+// same; what tells the slots apart is only how far the search went.
+//
+// The adders' `ADC`/`STA $1E72` and the `INC $1FD4,X` the ant pays out with are
+// absolute, through the data bank, and cost 8 a byte through every bank that
+// mirrors low WRAM, so a caller has to have one of those to be priced.
+static const CosimRun SCORE_SIDE_FIRST = {12 + 18 + 18, 7};  // BMI, LDA #0, BRA
+static const CosimRun SCORE_SIDE_SECOND = {18 + 18, 5};      // BMI taken, LDA #2
+// `PHX : JSR $C7C2`, and after it `TAX : JMP ($C819,X)`, whose two table bytes
+// are fetched from bank $80 like the code.
+static const CosimRun SCORE_CALL = {28 + 40 + 12 + 36, 10};
+// `$80:C7C2`, indexed by the slot it answers, halved: the first `CMP $1E84`
+// matching, the second `CMP $1E86`, or neither and `LDA #$0004`.
+static const CosimRun SCORE_SEARCH[3] = {
+    {34 + 12 + 18 + 18 + 40, 11},
+    {34 + 18 + 34 + 12 + 18 + 40, 14},
+    {34 + 18 + 34 + 18 + 18 + 40, 14},
+};
+// `PLA : SED : CLC : ADC : STA : BCC` taken to `CLD : RTL`...
+static const CosimRun SCORE_ADD_LOW = {34 + 12 + 12 + 34 + 34 + 18 + 12 + 42, 13};
+// ...or not taken, and `LDA #$0000 : ADC : STA` carries into the high half.
+static const CosimRun SCORE_ADD_HIGH = {
+    34 + 12 + 12 + 34 + 34 + 12 + 18 + 34 + 34 + 12 + 42, 22};
+// `$80:C817  PLA : RTL`, for a side nobody owns.
+static const CosimRun SCORE_DISCARD = {34 + 42, 2};
+
+static int score_cycles(bool second_side, const ScoreResult* r, bool fast) {
+  const CosimRun* tail = r->x == SCORE_SLOT_NONE ? &SCORE_DISCARD
+                         : r->high               ? &SCORE_ADD_HIGH
+                                                 : &SCORE_ADD_LOW;
+  return cosim_run_cycles(second_side ? &SCORE_SIDE_SECOND : &SCORE_SIDE_FIRST,
+                          fast) +
+         cosim_run_cycles(&SCORE_CALL, fast) +
+         cosim_run_cycles(&SCORE_SEARCH[r->x / 2], fast) +
+         cosim_run_cycles(tail, fast);
+}
+
+// What `$81:8506` costs, which the short handlers' pieces below already know.
+static int react_cycles(uint8_t piece, bool fast, bool dp_unaligned);
+
 // The five exits that end inside `$81:C4A6`, indexed by `AntCollideBlock`,
 // and the same table prices `$81:C440` — see the enum for the three bytes that
 // differ and why none of them is on a priced path.
@@ -2119,7 +2282,24 @@ static const CosimRun ANT_COST[ANT_BLOCK_COUNT] = {
                           51, 4},
     // $81:C4B7 through the damage subtraction, the `BMI` falling through, and
     // the `BEQ` at `$81:C4D7` taking it to the `CLC : RTL` at `$81:C50A`.
-    [MON_BLK_NO_DAMAGE] = {18 + 18 + 312 + 18 + 54, 43, 3},
+    [MON_BLK_NO_DAMAGE] = {312 + 18 + 54, 43, 3},
+    // $81:C440's survivor: the entry, the subtraction, the `BMI` and the `BEQ`
+    // falling through, `STA $22` and the `JML $81:8506`. It is
+    // `HP_9B6B_SURVIVED` to the cycle, from another listing, as the no-damage
+    // exit is `ENEMY_BLK_NO_DAMAGE`'s.
+    [MON_BLK_SURVIVED] = {36 + 236 + 12 + 28 + 12 + 28 + 24, 47, 4},
+    // ...the `BMI` taken instead, to `STA $22 : STZ $7E : JSR $BBEB`, and after
+    // it `SEC : RTL`. The same on both copies: the `$5D`/`$5E` pair costs the
+    // same in either order.
+    [MON_BLK_DIED] = {36 + 236 + 18 + 28 + 28 + 40 + 12 + 42, 46, 4},
+    // `$81:BBEB  LDX #$0300 : LDA $20 : BEQ` not taken, `JSL score_add`, then
+    // `LDA $20 : AND #$8000 : ASL : ROL : ROL : TAX : INC $1FD4,X`, and `DEC $2A
+    // : RTS`.
+    [MON_BLK_AWARD] = {18 + 28 + 12 + 54 + 28 + 18 + 12 + 12 + 12 + 12 + 62 +
+                           50 + 40,
+                       26, 3},
+    // ...or the `BEQ` taken, straight to `DEC $2A : RTS`.
+    [MON_BLK_AWARD_FREE] = {18 + 28 + 18 + 50 + 40, 10, 2},
 };
 
 static bool ant_cycles(const AntCollideWork* k, bool fast,
@@ -2129,6 +2309,9 @@ static bool ant_cycles(const AntCollideWork* k, bool fast,
   for (int i = 0; i < ANT_BLOCK_COUNT; i++)
     cycles +=
         k->blocks[i] * cosim_run_cycles_dp(&ANT_COST[i], fast, dp_unaligned);
+  if (k->react != ANT_REACT_NONE)
+    cycles += react_cycles(k->react, fast, dp_unaligned);
+  if (k->scored) cycles += score_cycles(k->score_second, &k->score, fast);
   *out = cycles;
   return true;
 }
@@ -2381,6 +2564,10 @@ static const CosimRun HANDLER_PIECE_COST[HANDLER_PIECE_COUNT] = {
     [HP_DR_TONGUE_SHOT_HIT] = {334, 35, 2},
 };
 
+static int react_cycles(uint8_t piece, bool fast, bool dp_unaligned) {
+  return cosim_run_cycles_dp(&HANDLER_PIECE_COST[piece], fast, dp_unaligned);
+}
+
 // False when a piece is `HP_DEEP`, or there were none.
 static bool pieces_cycles(const HandlerPieces* p, bool fast, bool dp_unaligned,
                           int* out) {
@@ -2632,12 +2819,37 @@ static void shim_shot_edaa_collide(Wram* w, const Rom* rom, const CosimRegs* in,
 // guard to try, and like `actor_845e` it leaves `supported` NULL. Unlike
 // `actor_845e` it does write, so it gets `w` and the whole-WRAM diff covers the
 // one store.
+//
+// What it costs is how many of the three `CMP : BEQ`s ran before one matched,
+// and then `STA $3E : CLC : RTL`; or all three falling through to `CLC : RTL`.
+static const CosimRun F6A3_TEST_FAILS = {18 + 12, 5, 0};  // CMP : BEQ not taken
+static const CosimRun F6A3_TEST_HITS = {18 + 18, 5, 0};   // ...taken
+static const CosimRun F6A3_RECORDED = {28 + 12 + 42, 4, 1};
+static const CosimRun F6A3_IGNORED = {12 + 42, 2, 0};
+
+static int f6a3_cycles(uint16_t arg, bool fast, bool unaligned) {
+  static const uint16_t RECORDS[] = {SHOT_F6A3_RECORD_A, SHOT_F6A3_RECORD_B,
+                                     SHOT_F6A3_RECORD_C};
+  CosimRun run = {0, 0, 0};
+  int i = 0;
+  while (i < 3 && arg != RECORDS[i]) i++;
+  run_add(&run, &F6A3_TEST_FAILS, i);
+  if (i < 3) {
+    run_add(&run, &F6A3_TEST_HITS, 1);
+    run_add(&run, &F6A3_RECORDED, 1);
+  } else {
+    run_add(&run, &F6A3_IGNORED, 1);
+  }
+  return cosim_run_cycles_dp(&run, fast, unaligned);
+}
+
 static void shim_shot_f6a3_collide(Wram* w, const Rom* rom, const CosimRegs* in,
                                    CosimRegs* out) {
   (void)rom;
   ActorHandlerRegs r = {.a = in->a, .x = in->x, .y = in->y, .c = in->c};
   shot_f6a3_collide(w, in->d, in->a, &r);
   handler_regs(&r, out);
+  cosim_cost(f6a3_cycles(in->a, in->fastrom, (in->d & 0xff) != 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -3252,6 +3464,9 @@ static bool thread_call_cycles(const ThreadCallWork* k, const CosimRegs* in,
     case SHOT_EDAA_COLLIDE_ENTRY:
       cycles += cosim_run_cycles(&EDAA_RTL, fast);
       break;
+    case SHOT_F6A3_COLLIDE_ENTRY:
+      cycles += f6a3_cycles(k->f6a3_arg, fast, dp_unaligned);
+      break;
     case ENEMY_9B6B_COLLIDE_ENTRY:
     case ENEMY_B95F_COLLIDE_ENTRY:
     case FRANKENSTEIN_COLLIDE_ENTRY:
@@ -3403,6 +3618,9 @@ static void shim_score_add(Wram* w, const Rom* rom, const CosimRegs* in,
   out->z = r.z;
   out->c = r.c;
   out->flags = COSIM_FLAG_N | COSIM_FLAG_Z | COSIM_FLAG_C;
+
+  if (in->db < 0x40 || (in->db >= 0x80 && in->db < 0xc0))
+    cosim_cost(score_cycles(in->n, &r, in->fastrom));
 }
 
 // ---------------------------------------------------------------------------
@@ -6039,11 +6257,82 @@ static void boss_bg_out(const BossBgRegs* r, const CosimRegs* in,
   out->flags = COSIM_FLAG_N | COSIM_FLAG_Z | COSIM_FLAG_C;
 }
 
+
+// What `$82:8069` costs, from `tools/cycles816.py --db=82`: its own `PEA
+// $0000 : PLD` makes every direct-page instruction aligned, and the tables at
+// `$1D56` are reached through bank `$82`, which sees low WRAM. The one thing
+// that moves is where the figure is read from. A word of it costs 12 and two
+// FastROM bytes from a bank at `$80` or above, and 16 from WRAM or a slow bank;
+// the runs below leave those reads out and `flip_cycles` adds them, two for the
+// header and one a tile.
+//
+// A row is `LDY $38 : DEY : DEY`, its tiles, and the tail from `$82:80A7` to
+// the `DEC $3A : BNE`. A tile is the eight instructions the header describes,
+// `STA [$2C]` writing WRAM; the last of a row falls out of its `BPL`, as the
+// last row falls out of its `BNE`.
+static bool bank_sees_low_wram(uint8_t db);
+static void palfade_queue_bill(CosimRun* zero, int slot);
+
+static const CosimRun FLIP_HEAD = {536 - 24, 43, 0};  // $82:8069 .. LDX $1D54
+static const CosimRun FLIP_ROW = {52, 4, 0};
+static const CosimRun FLIP_TILE = {248, 15, 0};
+static const CosimRun FLIP_ROW_TAIL = {558, 42, 0};
+static const CosimRun FLIP_END = {124, 13, 0};       // STX .. JSL $80:83AE
+static const CosimRun FLIP_LEAVE = {34 + 42, 2, 0};  // PLD : RTL
+static const CosimRun FLIP_LAST_BRANCH = {-6, 0, 0};  // a branch not taken
+static const CosimRun FIGURE_WORD_FAST = {12, 2, 0};
+static const CosimRun FIGURE_WORD_SLOW = {16, 0, 0};
+
+// False for a shape no stored figure has -- a row of no tiles, or none of
+// rows -- whose loops wrap, and which the declared mean is left to answer.
+static bool flip_cycles(const BossBgRegs* r, bool fast, int* out) {
+  if (r->rows == 0 || r->row_bytes < 2 || r->row_bytes > 0x7ffe) return false;
+  const int tiles = r->row_bytes / 2;
+  const int rows = r->rows;
+  CosimRun run = {0, 0, 0};
+  run_add(&run, &FLIP_HEAD, 1);
+  run_add(&run, &FLIP_ROW, rows);
+  run_add(&run, &FLIP_TILE, rows * tiles);
+  run_add(&run, &FLIP_LAST_BRANCH, rows);  // each row's last `BPL`
+  run_add(&run, &FLIP_ROW_TAIL, rows);
+  run_add(&run, &FLIP_LAST_BRANCH, 1);     // ...and the last `BNE`
+  run_add(&run, r->bank >= 0x80 ? &FIGURE_WORD_FAST : &FIGURE_WORD_SLOW,
+          2 + rows * tiles);
+  run_add(&run, &FLIP_END, 1);
+  palfade_queue_bill(&run, r->c ? -1 : (int)r->x);
+  run_add(&run, &FLIP_LEAVE, 1);
+  *out = cosim_run_cycles(&run, fast);
+  return true;
+}
+
+// `$82:8014`, the unmirrored figure, is the flip without the staging: the
+// same head less the three stores that set up `$2C`/`$2E`, and a row that
+// files the ROM address straight into the tables and moves on.
+static const CosimRun QUEUE_HEAD = {444 - 24, 33, 0};  // $82:8014 .. LDX $1D54
+static const CosimRun QUEUE_ROW = {108 + 376 + 6, 37, 0};
+
+static bool queue_cycles(const BossBgRegs* r, bool fast, int* out) {
+  if (r->rows == 0 || r->row_bytes < 2 || r->row_bytes > 0x7ffe) return false;
+  CosimRun run = {0, 0, 0};
+  run_add(&run, &QUEUE_HEAD, 1);
+  run_add(&run, r->bank >= 0x80 ? &FIGURE_WORD_FAST : &FIGURE_WORD_SLOW, 2);
+  run_add(&run, &QUEUE_ROW, r->rows);
+  run_add(&run, &FLIP_LAST_BRANCH, 1);  // the last `BNE`
+  run_add(&run, &FLIP_END, 1);
+  palfade_queue_bill(&run, r->c ? -1 : (int)r->x);
+  run_add(&run, &FLIP_LEAVE, 1);
+  *out = cosim_run_cycles(&run, fast);
+  return true;
+}
+
 static void shim_boss_bg_queue(Wram* w, const Rom* rom, const CosimRegs* in,
                                CosimRegs* out) {
   BossBgRegs r;
   boss_bg_queue(w, rom, &r);
   boss_bg_out(&r, in, out);
+  int cycles;
+  if (bank_sees_low_wram(in->db) && queue_cycles(&r, in->fastrom, &cycles))
+    cosim_cost(cycles);
 }
 
 static void shim_boss_bg_queue_flip(Wram* w, const Rom* rom,
@@ -6051,6 +6340,9 @@ static void shim_boss_bg_queue_flip(Wram* w, const Rom* rom,
   BossBgRegs r;
   boss_bg_queue_flip(w, rom, &r);
   boss_bg_out(&r, in, out);
+  int cycles;
+  if (bank_sees_low_wram(in->db) && flip_cycles(&r, in->fastrom, &cycles))
+    cosim_cost(cycles);
 }
 
 static void palfade_queue_bill(CosimRun* zero, int slot);
@@ -6635,14 +6927,29 @@ static void shim_hud_refresh(Wram* w, const Rom* rom, const CosimRegs* in,
 // Queue A and queue B are dispatched off their slots -- `$80:83E9` and
 // `$80:8446` read the slot and skip it when it is zero -- so the slot table is
 // what publishes a job. The count comes too, because `$80:840B` decrements it
-// while we are holding it and only the delta survives that.
+// while we are holding it and only the delta survives that. The slot is
+// searched for again where the ROM searches (`CosimCommitSpan::scan_from`),
+// from `$80:83B7 LDX #$0038` and `$80:8421 LDX #$001C`.
+//
+// How long before the end that is: after the `LDY $12A0,X` that reads the slot
+// it takes, `BEQ` taken and `$80:83C5`..`$83D1` to the `INC $000C`, with the
+// `RTL` the routine leaves by left out; queue B's is `BEQ`, `DEC`, the two
+// stores, `PLA` and `INC $000E`. A routine that calls the add rather than
+// ending in it adds what runs after.
+#define VBL_A_SCAN_FROM 0x38
+#define VBL_B_SCAN_FROM 0x1c
+#define VBL_A_SETTLE (18 + 206)
+#define VBL_B_SETTLE (18 + 12 + 40 + 34 + 40 + 56)
+#define VBL_A_RTL 42
 static const CosimCommitSpan COMMIT_VBL_A[] = {
-    {W_VBL_QUEUE_A, W_VBL_QUEUE_A_SLOTS * 4, false},
-    {W_VBL_QUEUE_A_COUNT, 2, true},
+    {W_VBL_QUEUE_A, W_VBL_QUEUE_A_SLOTS * 4, false, VBL_A_SCAN_FROM,
+     VBL_A_SETTLE},
+    {W_VBL_QUEUE_A_COUNT, 2, true, 0, 0},
 };
 static const CosimCommitSpan COMMIT_VBL_B[] = {
-    {W_VBL_QUEUE_B, W_VBL_QUEUE_B_SLOTS * 4, false},
-    {W_VBL_QUEUE_B_COUNT, 2, true},
+    {W_VBL_QUEUE_B, W_VBL_QUEUE_B_SLOTS * 4, false, VBL_B_SCAN_FROM,
+     VBL_B_SETTLE},
+    {W_VBL_QUEUE_B_COUNT, 2, true, 0, 0},
 };
 
 // The VRAM queue is the other shape: `$80:9EB9` bounds the drain with
@@ -6659,10 +6966,20 @@ static const CosimCommitSpan COMMIT_RENDER_FLAGS[] = {{W_RENDER_FLAGS, 2, false}
 
 // The widest commit in the registry: the row loop's cursor, absolute for the
 // same reason `$CE` is, and then the vblank job queued on top of it.
+//
+// The two figures return through the add's `RTL` and then `PLD`; the single
+// upload only through the `RTL`.
 static const CosimCommitSpan COMMIT_BOSS_BG[] = {
-    {W_BG_DMA_CURSOR, 2, false},
-    {W_VBL_QUEUE_A, W_VBL_QUEUE_A_SLOTS * 4, false},
-    {W_VBL_QUEUE_A_COUNT, 2, true},
+    {W_BG_DMA_CURSOR, 2, false, 0, 0},
+    {W_VBL_QUEUE_A, W_VBL_QUEUE_A_SLOTS * 4, false, VBL_A_SCAN_FROM,
+     VBL_A_SETTLE + VBL_A_RTL + 34},
+    {W_VBL_QUEUE_A_COUNT, 2, true, 0, 0},
+};
+static const CosimCommitSpan COMMIT_BOSS_BG_ONE[] = {
+    {W_BG_DMA_CURSOR, 2, false, 0, 0},
+    {W_VBL_QUEUE_A, W_VBL_QUEUE_A_SLOTS * 4, false, VBL_A_SCAN_FROM,
+     VBL_A_SETTLE + VBL_A_RTL},
+    {W_VBL_QUEUE_A_COUNT, 2, true, 0, 0},
 };
 
 // ---------------------------------------------------------------------------
@@ -6730,6 +7047,26 @@ static const CosimRun SCHED_COST[SCHED_BLOCK_COUNT] = {
     [SCHED_TICK_NEXT] = {42, 4, 0},
     [SCHED_TICK_TAIL] = {94, 8, 0},
 };
+
+// `$80:8398` called on its own: `SCHED_TICK_HEAD` without its `JSR` (40, 3
+// bytes) and `SCHED_TICK_TAIL` without the caller's `LDX #$0000` (18, 3).
+static const CosimRun TICK_WAITS_HEAD = {58 - 40, 6 - 3, 0};
+static const CosimRun TICK_WAITS_TAIL = {94 - 18, 8 - 3, 0};
+
+static int tick_waits_cycles(const Wram* w, bool fast) {
+  int cycles = cosim_run_cycles(&TICK_WAITS_HEAD, fast) +
+               (WRAM_THREAD_SLOTS - 1) *
+                   cosim_run_cycles(&SCHED_COST[SCHED_TICK_NEXT], fast) +
+               cosim_run_cycles(&TICK_WAITS_TAIL, fast);
+  for (int slot = 0; slot < WRAM_THREAD_SLOTS; slot++) {
+    uint16_t wait = wram_r16(w, W_THREAD_WAIT + (uint32_t)slot * 2);
+    const int b = !(wait & 0x8000) ? SCHED_TICK_EMPTY
+                  : wait == 0x8000 ? SCHED_TICK_DONE
+                                   : SCHED_TICK_STEP;
+    cycles += cosim_run_cycles(&SCHED_COST[b], fast);
+  }
+  return cycles;
+}
 
 static int sched_cycles(const SchedWork* k, bool fast) {
   int cycles = 0;
@@ -8962,9 +9299,17 @@ static void shim_mainloop_frame(Wram* w, const Rom* rom, const CosimRegs* in,
                cosim_run_cycles(&PLAYERS, fast);
   // The HUD prices itself only from an aligned page and a low data bank; see
   // `hud_report_cost`.
-  cycles += (in->d & 0xff) == 0 && in->db < 0x80
-                ? hud_cycles(&work, in->fastrom)
-                : registry_cycles("hud_refresh", &hud_mean);
+  // The HUD's queue add ends the `JSL` to it, so its search is that far
+  // before the HUD's own end: everything the loop does after is later.
+  const int to_hud = 2 * cosim_run_cycles(&JSL, fast) +
+                     cosim_run_cycles(&PAUSE_TEST, in->fastrom) +
+                     cosim_run_cycles(&PAUSE_REST, in->fastrom) +
+                     (pad != PAUSE_PAD_SELECT ? 6 : 0);
+  const int hud_took = (in->d & 0xff) == 0 && in->db < 0x80
+                           ? hud_cycles(&work, in->fastrom)
+                           : registry_cycles("hud_refresh", &hud_mean);
+  cycles += hud_took;
+  cosim_commit_decide(0, to_hud + hud_took - VBL_A_RTL - VBL_A_SETTLE);
   if (next == MAINLOOP_NO_PLAYERS) {
     cycles += 6;
   } else {
@@ -31309,9 +31654,15 @@ static void shim_mainloop_leaving_frame(Wram* w, const Rom* rom,
                cosim_run_cycles(&PAUSE_REST, in->fastrom) +
                (pad != PAUSE_PAD_SELECT ? 6 : 0) +
                cosim_run_cycles(&EITHER, fast);
-  cycles += (in->d & 0xff) == 0 && in->db < 0x80
-                ? hud_cycles(&work, in->fastrom)
-                : registry_cycles("hud_refresh", &hud_mean);
+  const int to_hud = 2 * cosim_run_cycles(&JSL, fast) +
+                     cosim_run_cycles(&PAUSE_TEST, in->fastrom) +
+                     cosim_run_cycles(&PAUSE_REST, in->fastrom) +
+                     (pad != PAUSE_PAD_SELECT ? 6 : 0);
+  const int hud_took = (in->d & 0xff) == 0 && in->db < 0x80
+                           ? hud_cycles(&work, in->fastrom)
+                           : registry_cycles("hud_refresh", &hud_mean);
+  cycles += hud_took;
+  cosim_commit_decide(0, to_hud + hud_took - VBL_A_RTL - VBL_A_SETTLE);
   if (next == MAINLOOP_NONE_RESCUED) {
     cycles += 6;
   } else {
@@ -34486,7 +34837,7 @@ static const CosimRoutine ROUTINES[] = {
     },
     {
         .name = "boss_bg_queue_one",
-        COSIM_COMMIT(COMMIT_BOSS_BG),
+        COSIM_COMMIT(COMMIT_BOSS_BG_ONE),
         .symbol = "$82:80E8",
         .entry = BOSS_BG_QUEUE_ONE_ENTRY,
         .ret_op = BOSS_BG_QUEUE_ONE_RTL,
