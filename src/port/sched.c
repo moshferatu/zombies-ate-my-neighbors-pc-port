@@ -381,33 +381,28 @@ void nmi_stack(Wram* w, PortCpu* c, NmiWork* k) {
 }
 
 // `LDA <pad> : STA <raw> : XBA : AND #$000F : TAX : LDA $81F9,X : AND #$00FF
-// : STA <dir>`. The high byte of the pad word is B Y Select Start and the
-// D-pad, and its low nibble is the D-pad.
-static void nmi_pad(Wram* w, const Rom* rom, PortCpu* c, uint16_t pad,
-                    uint32_t raw, uint32_t dir) {
-  c->a = pad;
-  set_nz16(c, c->a);
-  wram_w16(w, raw, c->a);
-  c->a = (uint16_t)((c->a >> 8) | (c->a << 8));
-  set_nz8(c, (uint8_t)c->a);
-  c->a &= 0x000fu;
-  set_nz16(c, c->a);
-  c->x = c->a;
-  set_nz16(c, c->x);
-  c->a = rom_word(rom, NMI_DIR_TABLE + c->x);
-  set_nz16(c, c->a);
-  c->a &= 0x00ffu;
-  set_nz16(c, c->a);
-  wram_w16(w, dir, c->a);
+// : STA <dir>`: the pad word as read, and the direction code of its D-pad. The
+// high byte of the pad word is B Y Select Start and the D-pad, and its low
+// nibble is the D-pad. Returns the code.
+static uint16_t nmi_pad(Wram* w, const Rom* rom, uint16_t pad, uint32_t raw,
+                        uint32_t dir) {
+  wram_w16(w, raw, pad);
+  const uint16_t code =
+      rom_word(rom, NMI_DIR_TABLE + ((pad >> 8) & 0x000fu)) & 0x00ffu;
+  wram_w16(w, dir, code);
+  return code;
 }
 
 void nmi_input(Wram* w, const Rom* rom, PortCpu* c, uint16_t joy1,
                uint16_t joy2, NmiWork* k) {
   // `REP #$30`
   c->p = (uint8_t)(c->p & ~(PORT_P_M | PORT_P_X));
-  nmi_pad(w, rom, c, joy1, W_JOY_RAW, W_JOY_DIR);
-  nmi_pad(w, rom, c, joy2, W_JOY_RAW + 2, W_JOY_DIR + 2);
+  nmi_pad(w, rom, joy1, W_JOY_RAW, W_JOY_DIR);
+  const uint16_t last = nmi_pad(w, rom, joy2, W_JOY_RAW + 2, W_JOY_DIR + 2);
   k->blocks[NMI_INPUT_RUN]++;
+  // N and Z are the last `AND`'s. `JSR vbl_queue_b_run` loads A and X before
+  // it reads them, and leaves Y alone, so A and X are not handed over.
+  set_nz16(c, last);
   c->pc = NMI_QUEUE_B_PC;
 }
 
@@ -530,19 +525,13 @@ static void mvn(Wram* w, PortCpu* c, uint8_t dst, uint8_t src, ResetWork* k) {
   c->db = dst;
 }
 
-static void lda(PortCpu* c, uint16_t v) {
-  c->a = v;
-  set_nz16(c, v);
-}
-
-static void ldx(PortCpu* c, uint16_t v) {
-  c->x = v;
-  set_nz16(c, v);
-}
-
-static void ldy(PortCpu* c, uint16_t v) {
-  c->y = v;
-  set_nz16(c, v);
+// `LDA #less_one : LDX #from : LDY #to : MVN dst,src`.
+static void move(Wram* w, PortCpu* c, uint16_t from, uint16_t to,
+                 uint16_t less_one, uint8_t dst, uint8_t src, ResetWork* k) {
+  c->a = less_one;
+  c->x = from;
+  c->y = to;
+  mvn(w, c, dst, src, k);
 }
 
 // A store's three fetches and its write: `STA` or `STZ` a byte wide, and a
@@ -560,7 +549,6 @@ static void store16(HwTrace* t, uint16_t reg, uint16_t v) {
 // `LDA #imm` a byte wide, and an `STA` of it.
 static void load_store8(PortCpu* c, HwTrace* t, uint16_t reg, uint8_t v) {
   c->a = (uint16_t)((c->a & 0xff00u) | v);
-  set_nz8(c, v);
   hw_run(t, RESET_ENTRY_LOAD);
   hw_w8(t, reg, v);
 }
@@ -613,28 +601,29 @@ static void init_ppu_regs(PortCpu* c, HwTrace* t) {
   load_store8(c, t, 0x420d, 0x01);
 }
 
+
 void reset_entry(Wram* w, PortCpu* c, HwTrace* t) {
   PORT_COVER(reset_entered);
   // `CLC : XCE`: native mode, and the carry the emulation bit it was.
   set_c(c, c->e);
   c->e = false;
-  // `REP #$30 : JML $80:80B6`, then `LDX #$01FF : TXS : LDA #$0000 : TCD`.
+  // `REP #$30 : JML $80:80B6`, then `LDX #$01FF : TXS : LDA #$0000 : TCD`:
+  // the boot stack, and page zero.
   c->p &= (uint8_t)~(PORT_P_M | PORT_P_X);
-  ldx(c, 0x01ff);
-  c->s = c->x;
-  lda(c, 0x0000);
-  c->d = c->a;
-  // `JSR init_ppu_regs`, and its `REP #$10 : SEP #$20 : LDX #0 : TXY : INY`.
+  c->s = 0x01ff;
+  c->d = 0x0000;
+  // `JSR init_ppu_regs`, and its `REP #$10 : SEP #$20 : LDX #0 : TXY : INY`:
+  // the two values it stores from X and Y.
   push16(w, c, RESET_PPU_BACK);
   c->p |= PORT_P_M;
-  ldx(c, 0x0000);
-  ldy(c, (uint16_t)(c->x + 1));
+  c->x = 0x0000;
+  c->y = 0x0001;
   hw_run(t, RESET_ENTRY_HEAD);
   init_ppu_regs(c, t);
   // `REP #$30 : LDA #$0000 : TCD : RTS`.
   c->p &= (uint8_t)~(PORT_P_M | PORT_P_X);
-  lda(c, 0x0000);
-  c->d = c->a;
+  c->a = 0x0000;
+  set_nz16(c, c->a);
   (void)pull16(w, c);
   hw_run(t, RESET_ENTRY_TAIL);
   c->pc = RESET_CLEAR_PC;
@@ -646,66 +635,48 @@ void reset_clear(Wram* w, PortCpu* c, ResetWork* k) {
   } MAGIC[] = {{0x2000, 0xa675}, {0x2062, 0x98a3}, {0x2122, 0x4102},
                {0x2126, 0x2217}};
 
-  lda(c, 0x0000);
-  wram_w16(w, 0x0000, c->a);
+  wram_w16(w, 0x0000, 0x0000);
+  // A warm start has all four magic words. The carry is the last `CMP`'s.
   bool warm = true;
   for (int i = 0; i < 4 && warm; i++) {
-    lda(c, wram_r16(w, MAGIC[i].at));
-    cmp16(c, c->a, MAGIC[i].magic);
+    const uint16_t word = wram_r16(w, MAGIC[i].at);
+    cmp16(c, word, MAGIC[i].magic);
     k->blocks[i == 0 ? RESET_HEAD : RESET_CHECK]++;
-    if (c->a != MAGIC[i].magic) warm = false;
+    if (word != MAGIC[i].magic) warm = false;
   }
 
   if (warm) {
     // $80EC: $0000-$1FFF, then $2128 to the end of the bank
     PORT_COVER(reset_warm);
-    lda(c, 0x1ffe);
-    ldx(c, 0x0000);
-    ldy(c, 0x0001);
     k->blocks[RESET_SETUP]++;
-    mvn(w, c, 0x7e, 0x7e, k);
-    lda(c, 0x0000);
-    wram_w16(w, 0x2128, c->a);
-    lda(c, 0xded5);
-    ldx(c, 0x2128);
-    ldy(c, 0x2129);
+    move(w, c, 0x0000, 0x0001, 0x1ffe, 0x7e, 0x7e, k);
+    wram_w16(w, 0x2128, 0x0000);
     k->blocks[RESET_WARM]++;
-    mvn(w, c, 0x7e, 0x7e, k);
+    move(w, c, 0x2128, 0x2129, 0xded5, 0x7e, 0x7e, k);
     k->blocks[RESET_BRA]++;
   } else {
     // $810D: the whole bank, then the magic
     PORT_COVER(reset_cold);
     k->blocks[RESET_TAKEN]++;
-    lda(c, 0xfffe);
-    ldx(c, 0x0000);
-    ldy(c, 0x0001);
     k->blocks[RESET_SETUP]++;
-    mvn(w, c, 0x7e, 0x7e, k);
-    for (int i = 0; i < 4; i++) {
-      lda(c, MAGIC[i].magic);
-      wram_w16(w, MAGIC[i].at, c->a);
-    }
+    move(w, c, 0x0000, 0x0001, 0xfffe, 0x7e, 0x7e, k);
+    for (int i = 0; i < 4; i++) wram_w16(w, MAGIC[i].at, MAGIC[i].magic);
     k->blocks[RESET_MAGIC]++;
   }
 
   // $8135: bank $7E over bank $7F
-  lda(c, 0x0000);
-  ldx(c, c->a);
-  ldy(c, c->a);
-  lda(c, (uint16_t)(c->a - 1));
-  mvn(w, c, 0x7f, 0x7e, k);
+  move(w, c, 0x0000, 0x0000, 0xffff, 0x7f, 0x7e, k);
   // PHK : PLB : REP #$30
   push8(w, c, (uint8_t)(c->pc >> 16));
   c->db = pull8(w, c);
-  set_nz8(c, c->db);
   c->p = (uint8_t)(c->p & ~(PORT_P_M | PORT_P_X));
-  // The NMI's vector at $00, and the screen's brightness at $136C.
-  lda(c, 0x8179);
-  wram_w16(w, 0x0000, c->a);
-  lda(c, 0x0080);
-  wram_w16(w, 0x0002, c->a);
-  lda(c, 0x0080);
-  wram_w16(w, 0x136c, c->a);
+  // The NMI's vector at $00, and the screen's brightness at $136C. A is the
+  // last `LDA #$0080`'s, N and Z with it.
+  wram_w16(w, 0x0000, 0x8179);
+  wram_w16(w, 0x0002, 0x0080);
+  wram_w16(w, 0x136c, 0x0080);
+  c->a = 0x0080;
+  set_nz16(c, c->a);
   k->blocks[RESET_TAIL]++;
   c->pc = RESET_NMI_ON_PC;
 }

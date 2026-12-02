@@ -260,7 +260,9 @@ typedef struct {
 
 void nmi_enter(Wram* w, PortCpu* c, NmiWork* k);
 void nmi_stack(Wram* w, PortCpu* c, NmiWork* k);
-// `rom` is for the table; `joy1`/`joy2` are `$4218`/`$421A` as read.
+// `rom` is for the table; `joy1`/`joy2` are `$4218`/`$421A` as read. It leaves
+// A and X as they came, where the ROM leaves the second pad's code and nibble,
+// which nothing reads.
 void nmi_input(Wram* w, const Rom* rom, PortCpu* c, uint16_t joy1,
                uint16_t joy2, NmiWork* k);
 void nmi_leave(Wram* w, PortCpu* c, NmiWork* k);

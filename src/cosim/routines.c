@@ -7357,6 +7357,8 @@ static void shim_nmi_input(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   nmi_input(w, rom, &c, in->joy[0], in->joy[1], &k);
   cpu_to(&c, out);
+  // `vbl_queue_b_run` loads A and X itself; Y goes through it to the jobs.
+  out->regs = COSIM_REG_Y;
   cosim_cost(nmi_cycles(&k, in->fastrom));
 }
 
