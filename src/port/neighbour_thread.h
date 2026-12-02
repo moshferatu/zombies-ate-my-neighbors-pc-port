@@ -342,7 +342,14 @@ enum {
 
 typedef struct {
   uint16_t blocks[NT_BLOCK_COUNT];
+  // The registers the routine it stopped for reads, which are all it
+  // answers for.
+  uint8_t reads;
 } NeighbourThreadWork;
+#define NT_READS_A 0x01u
+#define NT_READS_X 0x02u
+#define NT_READS_Y 0x04u
+#define NT_READS_AXY 0x07u
 
 // What a stretch needs of where it starts.
 typedef enum {

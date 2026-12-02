@@ -10184,9 +10184,13 @@ static bool neighbour_thread_bank_ok(const CosimRegs* in) {
                              CosimRegs* out) {                               \
     PortCpu c;                                                               \
     NeighbourThreadWork k = {0};                                             \
+    k.reads = NT_READS_AXY;                                                  \
     cpu_from(in, &c);                                                        \
     port(w, rom, &c, &k);                                                    \
     cpu_to(&c, out);                                                         \
+    out->regs = (uint8_t)((k.reads & NT_READS_A ? COSIM_REG_A : 0) |         \
+                          (k.reads & NT_READS_X ? COSIM_REG_X : 0) |         \
+                          (k.reads & NT_READS_Y ? COSIM_REG_Y : 0));         \
     cosim_cost(neighbour_thread_cycles(&k, in));                             \
   }
 NEIGHBOUR_THREAD_STRETCHES(X)
