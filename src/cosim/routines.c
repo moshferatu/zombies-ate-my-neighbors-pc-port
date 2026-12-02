@@ -7903,10 +7903,13 @@ static bool accepts_pictures_resume(const Wram* w, const CosimRegs* in) {
                           CosimRegs* out) {                                 \
     (void)rom;                                                              \
     PortCpu c;                                                              \
-    BodyWork k = {0};                                                       \
+    BodyWork k = {.reads = BODY_READS_AXY};                                 \
     cpu_from(in, &c);                                                       \
     call;                                                                   \
     cpu_to(&c, out);                                                        \
+    out->regs = (uint8_t)((k.reads & BODY_READS_A ? COSIM_REG_A : 0) |      \
+                          (k.reads & BODY_READS_X ? COSIM_REG_X : 0) |      \
+                          (k.reads & BODY_READS_Y ? COSIM_REG_Y : 0));      \
     cosim_cost(body_cycles(&k, table,                                       \
                            (int)(sizeof(table) / sizeof((table)[0])), in)); \
   }

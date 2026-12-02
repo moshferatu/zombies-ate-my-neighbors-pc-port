@@ -41,11 +41,21 @@
 // harness to price. `fast_data` and `slow_data` are data bytes a run read
 // outside its own listing: the level lists in bank `$9F`, which cost what a
 // program byte does, and anything that would cost 8 whatever `$420D` says.
+//
+// `reads` is the registers the code a stretch leaves for reads before it
+// loads them, `BODY_READS_*`: that much of what the stretch leaves is the
+// ROM's, and the rest is whatever it was.
 typedef struct {
   uint16_t blocks[24];
   uint16_t fast_data;
   uint16_t slow_data;
+  uint8_t reads;
 } BodyWork;
+
+#define BODY_READS_A 0x01u
+#define BODY_READS_X 0x02u
+#define BODY_READS_Y 0x04u
+#define BODY_READS_AXY 0x07u
 
 // --- $81:81F6  victims_body ---------------------------------------------------
 //
