@@ -139,36 +139,102 @@ static void set_page(Wram* w, const PortCpu* c, uint8_t at, uint16_t v) {
   wram_w16(w, (uint16_t)(c->d + at), v);
 }
 
-static void lda(PortCpu* c, uint16_t v) {
-  c->a = v;
-  set_nz16(c, v);
-}
-
-static void ldx(PortCpu* c, uint16_t v) {
-  c->x = v;
-  set_nz16(c, v);
-}
-
-static void ldy(PortCpu* c, uint16_t v) {
-  c->y = v;
-  set_nz16(c, v);
-}
-
 static void ran(ThreadStretchWork* k, int block) { k->blocks[block]++; }
 
+// Where a stretch stops, and which registers the code there reads: its shim
+// hands over only those. N and Z are set here, as the ROM leaves them.
+//
+// ...none: the code there loads what it uses.
+static void stop(PortCpu* c, ThreadStretchWork* k, uint32_t pc) {
+  c->pc = pc;
+  k->reads = 0;
+}
+
+// ...the same, N and Z from a value loaded last.
+static void stop_nz(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                    uint16_t loaded) {
+  set_nz16(c, loaded);
+  stop(c, k, pc);
+}
+
+// ...A, loaded last: a sleep, a sound, pictures.
+static void stop_a(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                   uint16_t a) {
+  c->a = a;
+  set_nz16(c, a);
+  c->pc = pc;
+  k->reads = TS_READS_A;
+}
+
+// ...A and then Y: a thread begun, a handler set.
+static void stop_ay(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                    uint16_t a, uint16_t y) {
+  c->a = a;
+  c->y = y;
+  set_nz16(c, y);
+  c->pc = pc;
+  k->reads = TS_READS_A | TS_READS_Y;
+}
+
+// ...A and then X.
+static void stop_ax(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                    uint16_t a, uint16_t x) {
+  c->a = a;
+  c->x = x;
+  set_nz16(c, x);
+  c->pc = pc;
+  k->reads = TS_READS_A | TS_READS_X;
+}
+
+// ...X and then Y: a place on the level.
+static void stop_xy(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                    uint16_t x, uint16_t y) {
+  c->x = x;
+  c->y = y;
+  set_nz16(c, y);
+  c->pc = pc;
+  k->reads = TS_READS_X | TS_READS_Y;
+}
+
+// ...A, X and then Y.
+static void stop_axy(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                     uint16_t a, uint16_t x, uint16_t y) {
+  c->a = a;
+  c->x = x;
+  c->y = y;
+  set_nz16(c, y);
+  c->pc = pc;
+  k->reads = TS_READS_AXY;
+}
+
+// ...those named, as the stretch has left them.
+static void stop_with(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                      uint8_t reads) {
+  c->pc = pc;
+  k->reads = reads;
+}
+
+// ...all three as they are: an `RTS` or `RTL`, to code that is not known
+// here.
+static void stop_return(PortCpu* c, ThreadStretchWork* k, uint32_t pc) {
+  c->pc = pc;
+  k->reads = TS_READS_AXY;
+}
+
+// The level's load up by what a thing weighs: `CLC : LDA : ADC : STA`, which
+// leaves C and V.
+static uint16_t load_up(Wram* w, PortCpu* c, uint16_t load) {
+  set_c(c, false);
+  const uint16_t to = adc16(c, wram_r16(w, W_SPAWN_LOAD), load);
+  wram_w16(w, W_SPAWN_LOAD, to);
+  return to;
+}
 // A branch on a flag, the first thing in a stretch.
 static bool branches(const PortCpu* c, uint8_t bit, ThreadStretchWork* k) {
   ran(k, TS_BRANCH);
   if (!flag(c, bit)) return false;
   ran(k, TS_TAKEN);
   return true;
-}
-
-// The level's load up by what a thing weighs.
-static void load_up(Wram* w, PortCpu* c, uint16_t load) {
-  set_c(c, false);
-  lda(c, adc16(c, wram_r16(w, W_SPAWN_LOAD), load));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
 }
 
 // `JSR` to a routine that is done here: its return is left on the stack as
@@ -512,53 +578,51 @@ bool thread_stretch_needs_met(const Wram* w, ThreadStretchNeeds needs,
 
 // --- an argument or two, and a call ------------------------------------------
 
+// `LDA #` before a sleep, a sound or pictures, which read only A.
 void thread_argument(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   for (int i = 0; i < THREAD_ARGUMENT_COUNT; i++) {
     if (THREAD_ARGUMENTS[i].pc != c->pc) continue;
-    lda(c, THREAD_ARGUMENTS[i].value);
     ran(k, TS_LDA_IMM);
-    c->pc += 3;
+    stop_a(c, k, c->pc + 3, THREAD_ARGUMENTS[i].value);
     return;
   }
 }
 
+// `LDA # : LDY #` before a thread begun or a handler set, which read both.
 void thread_pair(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   for (int i = 0; i < THREAD_PAIR_COUNT; i++) {
     if (THREAD_PAIRS[i].pc != c->pc) continue;
-    c->a = THREAD_PAIRS[i].a;
-    ldy(c, THREAD_PAIRS[i].y);
     ran(k, TS_LDA_LDY_IMM);
-    c->pc += 6;
+    stop_ay(c, k, c->pc + 6, THREAD_PAIRS[i].a, THREAD_PAIRS[i].y);
     return;
   }
 }
 
 // --- the weed ----------------------------------------------------------------
 
+// Who is nearest, however far, from the root.
 void weed_snap_aim(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->a = WEED_ANYBODY;
-  c->x = page(w, c, WEED_DP_ROOT_X);
-  ldy(c, page(w, c, WEED_DP_ROOT_Y));
   ran(k, TS_WEED_AIM);
-  c->pc = WEED_SNAP_ASK_PC;
+  stop_axy(c, k, WEED_SNAP_ASK_PC, WEED_ANYBODY, page(w, c, WEED_DP_ROOT_X),
+           page(w, c, WEED_DP_ROOT_Y));
 }
 
+// ...kept, and four pictures shown.
 void weed_snap_show(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, WEED_DP_TARGET, c->a);
-  lda(c, WEED_SNAP_PICTURES);
   ran(k, TS_WEED_SHOW);
-  c->pc = WEED_SNAP_SHOW_PC;
+  stop_a(c, k, WEED_SNAP_SHOW_PC, WEED_SNAP_PICTURES);
 }
 
 // A seed is handed where it begins, a pixel above the root and so far
-// across, and who it is thrown at.
+// across, and who it is thrown at. C and V are left by the sum across.
 void weed_throw(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   for (int i = 0; i < WEED_THROW_COUNT; i++) {
@@ -566,59 +630,57 @@ void weed_throw(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     if (t->pc != c->pc) continue;
     if (t->picture) {
       PORT_COVER(weed_throw_shows);
-      c->y = page(w, c, WEED_DP_RECORD);
-      wram_w16(w, (uint16_t)(c->y + ACTOR_META), t->picture);
+      wram_w16(w, (uint16_t)(page(w, c, WEED_DP_RECORD) + ACTOR_META),
+               t->picture);
     } else {
       PORT_COVER(weed_throw_first);
     }
     const uint16_t root_x = page(w, c, WEED_DP_ROOT_X);
-    uint16_t x;
-    if (t->across < 0) {
-      set_c(c, true);
-      x = sbc16(c, root_x, (uint16_t)-t->across);
-    } else {
-      set_c(c, false);
-      x = adc16(c, root_x, (uint16_t)t->across);
-    }
+    set_c(c, t->across < 0);
+    const uint16_t x = t->across < 0
+                           ? sbc16(c, root_x, (uint16_t)-t->across)
+                           : adc16(c, root_x, (uint16_t)t->across);
     set_page(w, c, WEED_DP_MARK_X, x);
     set_page(w, c, WEED_DP_MARK_Y, (uint16_t)(page(w, c, WEED_DP_ROOT_Y) - 1));
     set_page(w, c, WEED_SEED_DP_PLACED_AT, page(w, c, WEED_DP_TARGET));
-    c->a = WEED_SEED_THREAD;
-    ldy(c, WEED_SEED_THREAD_BANK);
     ran(k, t->block);
-    c->pc = t->spawn_pc;
+    stop_ay(c, k, t->spawn_pc, WEED_SEED_THREAD, WEED_SEED_THREAD_BANK);
     return;
   }
 }
 
+// Its first picture again, and forty-five passes of rest. The `RTS` goes
+// back to whatever ran the state, with Y the record and A the state.
 void weed_snap_rest(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->y = page(w, c, WEED_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), WEED_PICTURE);
+  const uint16_t record = page(w, c, WEED_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_META), WEED_PICTURE);
   // The state's first pass is its last instructions here: one counted off.
   set_page(w, c, WEED_DP_REST_LEFT, WEED_REST_PASSES - 1);
   set_page(w, c, WEED_DP_STATE, WEED_STATE_REST);
-  c->a = WEED_STATE_REST;
-  set_nz16(c, WEED_REST_PASSES - 1);
   ran(k, TS_WEED_REST);
-  c->pc = WEED_SNAP_RTS_PC;
+  c->a = WEED_STATE_REST;
+  c->y = record;
+  set_nz16(c, WEED_REST_PASSES - 1);
+  stop_return(c, k, WEED_SNAP_RTS_PC);
 }
 
 // `STZ $36 : LDA #$0002` and the loop's sleep.
 static void weed_sleeps(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, WEED_DP_CLEARED, 0);
-  lda(c, WEED_YIELD_TICKS);
   ran(k, TS_WEED_AGAIN);
-  c->pc = WEED_YIELD_PC;
+  stop_a(c, k, WEED_YIELD_PC, WEED_YIELD_TICKS);
 }
 
+// The end of a pass: with no fate it sleeps, and with one the `BPL` after
+// reads its sign.
 void weed_pass_end(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, WEED_DP_FATE));
+  const uint16_t fate = page(w, c, WEED_DP_FATE);
   ran(k, TS_WEED_FATE);
-  if (c->a != 0) {
+  if (fate != 0) {
     PORT_COVER(weed_pass_fated);
-    c->pc = WEED_FATE_PC;
+    stop_nz(c, k, WEED_FATE_PC, fate);
     return;
   }
   PORT_COVER(weed_pass_sleeps);
@@ -626,36 +688,38 @@ void weed_pass_end(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   weed_sleeps(w, c, k);
 }
 
+// Negative, it was killed; positive, it only ends. Both load what they use.
 void weed_fate(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   ran(k, TS_BRANCH);
   if (flag(c, PORT_P_N)) {
     PORT_COVER(weed_fate_killed);
-    c->pc = WEED_KILLED_PC;
+    stop(c, k, WEED_KILLED_PC);
     return;
   }
   PORT_COVER(weed_fate_ends);
   ran(k, TS_TAKEN);
-  c->pc = WEED_END_PC;
+  stop(c, k, WEED_END_PC);
 }
 
+// Its entry in the level's list, to be marked.
 void weed_died(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, WEED_DP_ENTRY));
   ran(k, TS_LDA_DP);
-  c->pc = WEED_MARK_PC;
+  stop_a(c, k, WEED_MARK_PC, page(w, c, WEED_DP_ENTRY));
 }
 
+// Its tiles' bits and its weight, and to the `JSR` that asks for a record.
 void weed_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   for (int i = 0; i < WEED_KIND_COUNT; i++) {
     if (WEED_KINDS[i].pc != c->pc) continue;
     set_page(w, c, WEED_DP_TILE_BITS, WEED_KINDS[i].tile_bits);
     ran(k, TS_WEED_KIND);
-    load_up(w, c, WEED_LOAD);
+    const uint16_t load = load_up(w, c, WEED_LOAD);
     ran(k, TS_WEED_ENTER);
-    c->pc = WEED_ALLOC_CALL_PC;
+    stop_nz(c, k, WEED_ALLOC_CALL_PC, load);
     return;
   }
 }
@@ -689,10 +753,8 @@ void weed_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, WEED_DP_CLEARED, 0);
   set_page(w, c, WEED_DP_FREEZE_HITS, 0);
   set_page(w, c, WEED_DP_ARM, 0);
-  c->a = WEED_HANDLER;
-  ldy(c, WEED_BANK);
   ran(k, TS_WEED_MADE);
-  c->pc = WEED_HANDLER_PC;
+  stop_ay(c, k, WEED_HANDLER_PC, WEED_HANDLER, WEED_BANK);
 }
 
 void weed_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -705,68 +767,73 @@ void weed_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // --- the follower ------------------------------------------------------------
 
-static void follower_where(const Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  c->x = page(w, c, FOLLOWER_DP_X);
-  ldy(c, page(w, c, FOLLOWER_DP_Y));
+// Where it is, to a call that reads X and Y.
+static void follower_ask(const Wram* w, PortCpu* c, ThreadStretchWork* k,
+                         uint32_t pc) {
   ran(k, TS_LDX_LDY_DP);
+  stop_xy(c, k, pc, page(w, c, FOLLOWER_DP_X), page(w, c, FOLLOWER_DP_Y));
 }
 
+// Is it on the level?
 void follower_look(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  follower_where(w, c, k);
-  c->pc = FOLLOWER_EDGE_PC;
+  follower_ask(w, c, k, FOLLOWER_EDGE_PC);
 }
 
+// ...if so, what is the tile it is over?
 void follower_on_level(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
   if (branches(c, PORT_P_C, k)) {
     PORT_COVER(follower_look_off_level);
-    c->pc = FOLLOWER_RTS_PC;
+    stop_return(c, k, FOLLOWER_RTS_PC);
     return;
   }
   PORT_COVER(follower_look_on_level);
-  follower_where(w, c, k);
-  c->pc = FOLLOWER_TILE_ASK_PC;
+  follower_ask(w, c, k, FOLLOWER_TILE_ASK_PC);
 }
 
+// ...and is it ground a weed can take? Then a frame's sleep before the tile
+// is put there.
 void follower_tile(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, (uint16_t)(c->a & FOLLOWER_GROUND));
+  const uint16_t ground = c->a & FOLLOWER_GROUND;
   ran(k, TS_FOLLOWER_TILE);
-  if (c->a == 0) {
+  if (ground == 0) {
     PORT_COVER(follower_tile_plain);
     ran(k, TS_TAKEN);
-    c->pc = FOLLOWER_RTS_PC;
+    c->a = ground;
+    set_nz16(c, ground);
+    stop_return(c, k, FOLLOWER_RTS_PC);
     return;
   }
   PORT_COVER(follower_tile_ground);
-  lda(c, 0x0001);
   ran(k, TS_LDA_IMM);
-  c->pc = FOLLOWER_MARK_SLEEP_PC;
+  stop_a(c, k, FOLLOWER_MARK_SLEEP_PC, 0x0001);
 }
 
+// The tile, at the place it kept.
 void follower_mark(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->a = FOLLOWER_TILE;
-  c->x = page(w, c, FOLLOWER_DP_TILE_X);
-  ldy(c, page(w, c, FOLLOWER_DP_TILE_Y));
   ran(k, TS_FOLLOWER_MARK);
-  c->pc = FOLLOWER_PUT_PC;
+  stop_axy(c, k, FOLLOWER_PUT_PC, FOLLOWER_TILE,
+           page(w, c, FOLLOWER_DP_TILE_X), page(w, c, FOLLOWER_DP_TILE_Y));
 }
 
+// No room on the level, and it ends; room, and its weight, and to the `JSR`
+// that asks for a record.
 void follower_room(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   if (branches(c, PORT_P_C, k)) {
     PORT_COVER(follower_no_room);
-    c->pc = FOLLOWER_NO_ROOM_PC;
+    stop_return(c, k, FOLLOWER_NO_ROOM_PC);
     return;
   }
   PORT_COVER(follower_has_room);
-  load_up(w, c, FOLLOWER_LOAD);
+  const uint16_t load = load_up(w, c, FOLLOWER_LOAD);
   ran(k, TS_FOLLOWER_LOAD);
-  c->pc = FOLLOWER_MAKE_PC;
+  stop_nz(c, k, FOLLOWER_MAKE_PC, load);
 }
 
 // The record it was given, and its page. The word at `$00` says which side
@@ -776,20 +843,21 @@ void follower_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t record = c->a;
   set_page(w, c, FOLLOWER_DP_RECORD, record);
   uint16_t flags = wram_r16(w, record);
+  uint16_t side;
   ran(k, TS_FOLLOWER_SIDE);
   if (page(w, c, FOLLOWER_DP_SIDE_GIVEN) & 0x8000u) {
     PORT_COVER(follower_made_left);
     flags &= (uint16_t)~FOLLOWER_FLIP;
-    c->x = 0xffff;
+    side = 0xffff;
     ran(k, TS_FOLLOWER_LEFT);
   } else {
     PORT_COVER(follower_made_right);
     ran(k, TS_TAKEN);
     flags |= FOLLOWER_FLIP;
-    c->x = 0x0000;
+    side = 0x0000;
     ran(k, TS_FOLLOWER_RIGHT);
   }
-  set_page(w, c, FOLLOWER_DP_SIDE, c->x);
+  set_page(w, c, FOLLOWER_DP_SIDE, side);
   set_page(w, c, FOLLOWER_DP_PLACE, 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
   set_page(w, c, FOLLOWER_DP_PLACE_LEFT, FOLLOWER_PLACE_FRAMES);
@@ -802,52 +870,53 @@ void follower_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, FOLLOWER_DP_LEFT, 0);
   wram_w16(w, record, (uint16_t)(flags | ACTOR_DRAW | ACTOR_PRIORITY_TOP));
   set_page(w, c, FOLLOWER_DP_HIT, 0);
-  c->a = FOLLOWER_HANDLER;
-  ldy(c, FOLLOWER_BANK);
   ran(k, TS_FOLLOWER_MADE);
-  c->pc = FOLLOWER_HANDLER_PC;
+  stop_ay(c, k, FOLLOWER_HANDLER_PC, FOLLOWER_HANDLER, FOLLOWER_BANK);
 }
 
 // Something touched it: drawn, with its last picture, for two frames.
 void follower_hit(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->y = page(w, c, FOLLOWER_DP_RECORD);
-  wram_w16(w, c->y, (uint16_t)(wram_r16(w, c->y) | ACTOR_DRAW));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), FOLLOWER_HIT_PICTURE);
-  lda(c, FOLLOWER_HIT_FRAMES);
+  const uint16_t record = page(w, c, FOLLOWER_DP_RECORD);
+  wram_w16(w, record, (uint16_t)(wram_r16(w, record) | ACTOR_DRAW));
+  wram_w16(w, (uint16_t)(record + ACTOR_META), FOLLOWER_HIT_PICTURE);
   ran(k, TS_FOLLOWER_HIT);
-  c->pc = FOLLOWER_HIT_SLEEP_PC;
+  stop_a(c, k, FOLLOWER_HIT_SLEEP_PC, FOLLOWER_HIT_FRAMES);
 }
 
 // --- the main thread ---------------------------------------------------------
 
-// `LDA $18 : BNE`: has the sound's bank been sent?
+// `LDA $18 : BNE`: has the sound's bank been sent? If not, `$1E7E` set and
+// the bank sent, which reads A.
 static void main_sound(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, MAIN_DP_SOUND_SET));
+  const uint16_t set = page(w, c, MAIN_DP_SOUND_SET);
   ran(k, TS_MAIN_SOUND_TEST);
-  if (c->a != 0) {
+  if (set != 0) {
     PORT_COVER(main_sound_was_set);
     ran(k, TS_TAKEN);
-    c->pc = MAIN_FIRST_RTL_PC;
+    c->a = set;
+    set_nz16(c, set);
+    stop_return(c, k, MAIN_FIRST_RTL_PC);
     return;
   }
   PORT_COVER(main_sound_unset);
-  lda(c, 0x0001);
-  wram_w16(w, W_MAIN_1E7E, c->a);
+  wram_w16(w, W_MAIN_1E7E, 0x0001);
   ran(k, TS_MAIN_SOUND);
-  c->pc = MAIN_SOUND_ASK_PC;
+  stop_a(c, k, MAIN_SOUND_ASK_PC, 0x0001);
 }
 
+// A game's first words: ten neighbours and its first level. Have the top
+// scores been set to what they begin as?
 void main_reset(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, W_MAIN_1B80, 0x2000);
   wram_w16(w, W_NEIGHBOURS_LEFT, MAIN_NEIGHBOURS);
   wram_w16(w, W_VICTIM_GATE, MAIN_NEIGHBOURS);
   wram_w16(w, W_LEVEL_NUMBER, rom_word(rom, MAIN_FIRST_LEVEL_OPERAND));
-  lda(c, wram_r16(w, W_SCORES_SET));
+  const uint16_t scores_set = wram_r16(w, W_SCORES_SET);
   ran(k, TS_MAIN_RESET);
-  if (c->a == 0) {
+  if (scores_set == 0) {
     PORT_COVER(main_scores_unset);
-    c->pc = MAIN_SCORES_ASK_PC;
+    stop_nz(c, k, MAIN_SCORES_ASK_PC, scores_set);
     return;
   }
   PORT_COVER(main_scores_were_set);
@@ -855,6 +924,7 @@ void main_reset(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   main_sound(w, c, k);
 }
 
+// ...which they now have.
 void main_scores_set(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
@@ -863,34 +933,40 @@ void main_scores_set(Wram* w, const Rom* rom, PortCpu* c,
   main_sound(w, c, k);
 }
 
+// The bank sent: `INC $18`, and the `RTL`.
 void main_sound_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t set = (uint16_t)(page(w, c, MAIN_DP_SOUND_SET) + 1);
   set_page(w, c, MAIN_DP_SOUND_SET, set);
   set_nz16(c, set);
   ran(k, TS_MAIN_SOUND_SET);
-  c->pc = MAIN_FIRST_RTL_PC;
+  stop_return(c, k, MAIN_FIRST_RTL_PC);
 }
 
+// The level's record asked for, from the two words at `$9F:0036` by the
+// level's offset: Y the first, X the second and A the offset.
 void level_record_ask(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   const uint16_t level = page(w, c, MAIN_DP_LEVEL);
   c->y = bus_r16(w, rom, LEVEL_RECORD_WORDS + level);
   c->x = bus_r16(w, rom, LEVEL_RECORD_WORDS + 2 + level);
-  lda(c, level);
+  c->a = level;
+  set_nz16(c, level);
   ran(k, TS_LEVEL_RECORD);
-  c->pc = LEVEL_RECORD_PC;
+  stop_with(c, k, LEVEL_RECORD_PC, TS_READS_AXY);
 }
 
+// A level faded in: a count goes up, and two ticks' sleep.
 void level_faded(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   wram_w16(w, W_LEVELS_FADED, (uint16_t)(wram_r16(w, W_LEVELS_FADED) + 1));
-  lda(c, 0x0002);
   ran(k, TS_LEVEL_FADED);
-  c->pc = MAIN_FRAME_SLEEP_PC;
+  stop_a(c, k, MAIN_FRAME_SLEEP_PC, 0x0002);
 }
 
-// A level begins with as many neighbours as the two players have saved.
+// A level begins with as many neighbours as the two players have saved, a
+// decimal sum whose carry is left. Then the first player's word, `$80:A8A4`,
+// which reads A and X.
 void level_count(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   wram_w16(w, W_SPAWN_LOAD, 0);
@@ -902,66 +978,63 @@ void level_count(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_v(c, false);
   wram_w16(w, W_VICTIM_GATE, saved);
   wram_w16(w, W_NEIGHBOURS_LEFT, saved);
-  c->a = 0x0000;
-  ldx(c, 0x0000);
   ran(k, TS_LEVEL_COUNT);
-  c->pc = LEVEL_COUNT_ASK_PC;
+  stop_ax(c, k, LEVEL_COUNT_ASK_PC, 0x0000, 0x0000);
 }
 
+// ...and the second's.
 void level_count_asked(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  c->a = 0x0000;
-  ldx(c, 0x0002);
   ran(k, TS_LDA_LDX_IMM);
-  c->pc = LEVEL_COUNT_ASK_B_PC;
+  stop_ax(c, k, LEVEL_COUNT_ASK_B_PC, 0x0000, 0x0002);
 }
 
+// The sprite cache's thread asked for.
 void cache_start(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   wram_w16(w, W_VISIBLE_ACTOR_COUNT, 0);
-  c->a = CACHE_THREAD;
-  ldy(c, CACHE_THREAD_BANK);
   ran(k, TS_CACHE_START);
-  c->pc = THREAD_START_PC;
+  stop_ay(c, k, THREAD_START_PC, CACHE_THREAD, CACHE_THREAD_BANK);
 }
 
 // --- three that are not the main thread's -----------------------------------
 
-// `REP #$30`, which the thread that comes here has done already.
+// `REP #$30`, which the thread that comes here has done already. The
+// frontend's first call goes on with an 8-bit `LDA`, which keeps A's high
+// byte, so all three are handed on.
 void frontend_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   c->p &= (uint8_t)~(PORT_P_M | PORT_P_X);
   ran(k, TS_REP);
-  c->pc = FRONTEND_LAYERS_PC;
+  stop_with(c, k, FRONTEND_LAYERS_PC, TS_READS_AXY);
 }
 
+// A word a player's thread keeps before it asks for its record.
 void player_keep(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, PLAYER_DP_KEPT, c->a);
   ran(k, TS_STA_DP);
-  c->pc = PLAYER_ALLOC_PC;
+  stop(c, k, PLAYER_ALLOC_PC);
 }
 
 static void spawner_sleeps(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, SPAWNER_DP_CLEARED, 0);
-  lda(c, 0x0001);
   ran(k, TS_SPAWNER_WAIT);
-  c->pc = SPAWNER_SLEEP_PC;
+  stop_a(c, k, SPAWNER_SLEEP_PC, 0x0001);
 }
 
 // It starts on an odd frame: on an even one it sleeps a frame first.
 void spawner_tick(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(wram_r16(w, W_FRAME_COUNT) & 0x0001));
+  const bool odd = (wram_r16(w, W_FRAME_COUNT) & 0x0001) != 0;
   ran(k, TS_SPAWNER_TICK);
-  if (c->a == 0) {
+  if (!odd) {
     PORT_COVER(spawner_tick_even);
-    lda(c, 0x0001);
     ran(k, TS_LDA_IMM);
-    c->pc = SPAWNER_TICK_SLEEP_PC;
+    stop_a(c, k, SPAWNER_TICK_SLEEP_PC, 0x0001);
     return;
   }
   PORT_COVER(spawner_tick_odd);
@@ -976,21 +1049,22 @@ void spawner_wait(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // --- the martian -------------------------------------------------------------
 
+// Its weight, and to the `JSR` that asks for a record.
 void martian_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, MARTIAN_LOAD);
+  const uint16_t load = load_up(w, c, MARTIAN_LOAD);
   ran(k, TS_MARTIAN_ENTER);
-  c->pc = MARTIAN_BEGIN_CALL_PC;
+  stop_nz(c, k, MARTIAN_BEGIN_CALL_PC, load);
 }
 
+// It walks, after a sleep.
 void martian_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   jsr_and_back(w, c, (uint16_t)(MARTIAN_BEGUN_PC & 0xffffu), k);
   set_page(w, c, MARTIAN_DP_STATE, MARTIAN_STATE_WALK);
   ran(k, TS_MARTIAN_WALKS);
-  lda(c, MARTIAN_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = MARTIAN_FIRST_SLEEP_PC;
+  stop_a(c, k, MARTIAN_FIRST_SLEEP_PC, MARTIAN_YIELD_TICKS);
 }
 
 // --- the werewolf ------------------------------------------------------------
@@ -999,38 +1073,41 @@ void martian_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 static void werewolf_make(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, WEREWOLF_MAKE_RETURN);
   ran(k, TS_JSR);
-  c->pc = WEREWOLF_MAKE_PC;
+  stop(c, k, WEREWOLF_MAKE_PC);
 }
 
+// Not due, and it ends; due, and its weight.
 void werewolf_enter(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
-  lda(c, wram_r16(w, W_TOURISTS_TURN));
+  const uint16_t due = wram_r16(w, W_TOURISTS_TURN);
   ran(k, TS_WOLF_ASK);
-  if (c->a == 0) {
+  if (due == 0) {
     PORT_COVER(werewolf_not_due);
-    c->pc = WEREWOLF_NONE_PC;
+    c->a = due;
+    set_nz16(c, due);
+    stop_return(c, k, WEREWOLF_NONE_PC);
     return;
   }
   PORT_COVER(werewolf_entered);
   ran(k, TS_TAKEN);
-  load_up(w, c, WEREWOLF_LOAD);
+  const uint16_t load = load_up(w, c, WEREWOLF_LOAD);
   ran(k, TS_MARTIAN_ENTER);  // the same four instructions
-  c->pc = WEREWOLF_HOWL_CHECK_PC;
+  stop_nz(c, k, WEREWOLF_HOWL_CHECK_PC, load);
 }
 
-// `$81:AC05`: see the header for why this begins where it does.
+// `$81:AC05`: see the header for why this begins where it does. With its
+// howl in the level's samples, it howls; the compare's flags are left.
 void werewolf_howl_check(Wram* w, const Rom* rom, PortCpu* c,
                          ThreadStretchWork* k) {
   (void)rom;
-  lda(c, wram_r16(w, W_APU_SOUNDS));
-  cmp16(c, c->a, WEREWOLF_SAMPLE_SET);
+  const uint16_t samples = wram_r16(w, W_APU_SOUNDS);
+  cmp16(c, samples, WEREWOLF_SAMPLE_SET);
   ran(k, TS_WOLF_HEARD);
-  if (c->a == WEREWOLF_SAMPLE_SET) {
+  if (samples == WEREWOLF_SAMPLE_SET) {
     PORT_COVER(werewolf_howled);
-    lda(c, WEREWOLF_HOWL);
     ran(k, TS_LDA_IMM);
-    c->pc = WEREWOLF_HOWL_CALL_PC;
+    stop_a(c, k, WEREWOLF_HOWL_CALL_PC, WEREWOLF_HOWL);
     return;
   }
   PORT_COVER(werewolf_unheard);
@@ -1044,13 +1121,13 @@ void werewolf_howled(Wram* w, const Rom* rom, PortCpu* c,
   werewolf_make(w, c, k);
 }
 
+// Its record dressed, and its first sleep.
 void werewolf_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(werewolf_dressed);
   set_page(w, c, WEREWOLF_DP_X, page(w, c, WEREWOLF_DP_PLACED_X));
   set_page(w, c, WEREWOLF_DP_Y, page(w, c, WEREWOLF_DP_PLACED_Y));
-  ldy(c, page(w, c, WEREWOLF_DP_RECORD));
-  const uint16_t record = c->y;
+  const uint16_t record = page(w, c, WEREWOLF_DP_RECORD);
   wram_w16(w, (uint16_t)(record + ACTOR_META), WEREWOLF_FIRST_PICTURE);
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), 0x0090);
   wram_w16(w, (uint16_t)(record + ACTOR_ATTR), WEREWOLF_START_ATTR);
@@ -1065,24 +1142,21 @@ void werewolf_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, WEREWOLF_DP_7E, 0);
   set_page(w, c, WEREWOLF_DP_KILLED, 0);
   set_page(w, c, WEREWOLF_DP_FATE, 0);
-  lda(c, WEREWOLF_FIRST_SLEEP);
   ran(k, TS_WOLF_MADE);
-  c->pc = WEREWOLF_FIRST_SLEEP_PC;
+  stop_a(c, k, WEREWOLF_FIRST_SLEEP_PC, WEREWOLF_FIRST_SLEEP);
 }
 
 // `$81:ABB6`: what is told of it comes to its handler.
 static void werewolf_handler(PortCpu* c, ThreadStretchWork* k) {
-  c->a = WEREWOLF_HANDLER;
-  ldy(c, WEREWOLF_BANK);
   ran(k, TS_LDA_LDY_IMM);
-  c->pc = WEREWOLF_HANDLER_CALL_PC;
+  stop_ay(c, k, WEREWOLF_HANDLER_CALL_PC, WEREWOLF_HANDLER, WEREWOLF_BANK);
 }
 
+// Ten for what it can be hit by.
 void werewolf_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, WEREWOLF_HEALTH);
-  set_page(w, c, WEREWOLF_DP_HURT, c->a);
-  set_page(w, c, WEREWOLF_DP_HURT_SEEN, c->a);
+  set_page(w, c, WEREWOLF_DP_HURT, WEREWOLF_HEALTH);
+  set_page(w, c, WEREWOLF_DP_HURT_SEEN, WEREWOLF_HEALTH);
   ran(k, TS_WOLF_HEALTH);
   werewolf_handler(c, k);
 }
@@ -1091,8 +1165,7 @@ void werewolf_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void werewolf_struck(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
-  lda(c, 0xffff);
-  set_page(w, c, WEREWOLF_DP_BLOW, c->a);
+  set_page(w, c, WEREWOLF_DP_BLOW, 0xffff);
   ran(k, TS_WOLF_UNBLOW);
   werewolf_handler(c, k);
 }
@@ -1110,17 +1183,16 @@ void werewolf_rested(Wram* w, const Rom* rom, PortCpu* c,
 // is over. The thread's start comes back past that test.
 static void werewolf_body_returns(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   if (pull16(w, c) == WEREWOLF_LOOP_RETURN) {
-    lda(c, page(w, c, WEREWOLF_DP_FATE));
+    const uint16_t fate = page(w, c, WEREWOLF_DP_FATE);
     ran(k, TS_WEED_FATE);
-    if (c->a != 0) {
-      c->pc = WEREWOLF_FATE_PC;
+    if (fate != 0) {
+      stop_nz(c, k, WEREWOLF_FATE_PC, fate);
       return;
     }
     ran(k, TS_TAKEN);
   }
-  lda(c, WEREWOLF_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = WEREWOLF_YIELD_PC;
+  stop_a(c, k, WEREWOLF_YIELD_PC, WEREWOLF_YIELD_TICKS);
 }
 
 // `$81:ABC0`: it runs from now.
@@ -1138,8 +1210,7 @@ void werewolf_crouched(Wram* w, const Rom* rom, PortCpu* c,
   PORT_COVER(werewolf_leapt);
   ran(k, TS_JMP);
   set_page(w, c, WEREWOLF_DP_STATE, WEREWOLF_STATE_FLIGHT);
-  ldy(c, page(w, c, WEREWOLF_DP_RECORD));
-  const uint16_t record = c->y;
+  const uint16_t record = page(w, c, WEREWOLF_DP_RECORD);
   wram_w16(w, (uint16_t)(record + ACTOR_META), WEREWOLF_LEAP_PICTURE);
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
@@ -1151,15 +1222,18 @@ void werewolf_crouched(Wram* w, const Rom* rom, PortCpu* c,
 
 // --- one instruction or two --------------------------------------------------
 
+// `LDA # : STA dp : RTS`, a thread's next state.
 void thread_setter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   for (int i = 0; i < THREAD_SETTER_COUNT; i++) {
     if (THREAD_SETTERS[i].pc != c->pc) continue;
-    lda(c, THREAD_SETTERS[i].value);
-    set_page(w, c, THREAD_SETTERS[i].at, c->a);
+    const uint16_t state = THREAD_SETTERS[i].value;
+    set_page(w, c, THREAD_SETTERS[i].at, state);
     ran(k, TS_LDA_IMM);
     ran(k, TS_STA_DP);
-    c->pc += 5;
+    c->a = state;
+    set_nz16(c, state);
+    stop_return(c, k, c->pc + 5);
     return;
   }
 }
@@ -1168,7 +1242,7 @@ void page_clear(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, PAGE_CLEARED, 0);
   ran(k, TS_STZ_DP);
-  c->pc = PAGE_CLEAR_RTS_PC;
+  stop_return(c, k, PAGE_CLEAR_RTS_PC);
 }
 
 void page_pull(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -1176,7 +1250,7 @@ void page_pull(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   c->d = pull16(w, c);
   set_nz16(c, c->d);
   ran(k, TS_PLD);
-  c->pc = PAGE_PULL_RTL_PC;
+  stop_return(c, k, PAGE_PULL_RTL_PC);
 }
 
 void carry_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -1184,56 +1258,58 @@ void carry_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_c(c, true);
   ran(k, TS_SEC);
-  c->pc = CARRY_SET_RTS_PC;
+  stop_return(c, k, CARRY_SET_RTS_PC);
 }
 
+// A victim's entry in the level's list, to be marked.
 void victim_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, VICTIM_DP_GONE));
   ran(k, TS_LDA_DP);
-  c->pc = VICTIM_GONE_CALL_PC;
+  stop_a(c, k, VICTIM_GONE_CALL_PC, page(w, c, VICTIM_DP_GONE));
 }
 
 // `LDA $00D2 : STA $04 : LDA #player : STA $06 : LDA #$F70B : LDY #$0082`,
 // or `$00D4` for the second player, to the `JSL thread_spawn`.
 static void way_out_begun(Wram* w, PortCpu* c, ThreadStretchWork* k,
-                          uint16_t player) {
-  lda(c, wram_r16(w, (uint16_t)(W_PLAYER_RECORDS + player)));
-  set_page(w, c, LEVEL_ENDING_DP_RECORD, c->a);
+                          uint16_t player, uint32_t pc) {
+  set_page(w, c, LEVEL_ENDING_DP_RECORD,
+           wram_r16(w, (uint16_t)(W_PLAYER_RECORDS + player)));
   set_page(w, c, LEVEL_ENDING_DP_PLAYER, player);
-  c->a = LEVEL_ENDING_THREAD;
-  ldy(c, LEVEL_ENDING_THREAD_BANK);
   ran(k, TS_LEVEL_ENDING_SPAWN);
+  stop_ay(c, k, pc, LEVEL_ENDING_THREAD, LEVEL_ENDING_THREAD_BANK);
 }
 
+// With nobody saved the game is lost: `SEC : RTL`, with A the nought it
+// read. Otherwise each player still in the level gets a way out.
 void level_ending(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, (uint16_t)(wram_r16(w, W_PLAYERS_RESCUED) |
-                    wram_r16(w, W_PLAYERS_RESCUED + 2)));
+  const uint16_t rescued = wram_r16(w, W_PLAYERS_RESCUED) |
+                           wram_r16(w, W_PLAYERS_RESCUED + 2);
   ran(k, TS_MAIN_PLAYERS);  // `LDA : ORA : BEQ` too
-  if (c->a == 0) {
+  if (rescued == 0) {
     PORT_COVER(level_ending_none_rescued);
     ran(k, TS_TAKEN);
-    c->pc = GAME_LOST_PC;
+    c->a = rescued;
+    set_nz16(c, rescued);
+    stop_return(c, k, GAME_LOST_PC);
     return;
   }
-  lda(c, wram_r16(w, W_HUD_PANEL_ON));
+  const uint16_t first_in = wram_r16(w, W_HUD_PANEL_ON);
   ran(k, TS_MAIN_NEIGHBOURS);  // `LDA abs` and a branch
-  if (c->a == 0) {
+  if (first_in == 0) {
     PORT_COVER(level_ending_first_out);
     ran(k, TS_TAKEN);
     level_ending_second(w, rom, c, k);
     return;
   }
   PORT_COVER(level_ending_first_leaves);
-  way_out_begun(w, c, k, 0);
-  c->pc = LEVEL_ENDING_FIRST_CALL_PC;
+  way_out_begun(w, c, k, 0, LEVEL_ENDING_FIRST_CALL_PC);
 }
 
 void level_ending_second(Wram* w, const Rom* rom, PortCpu* c,
                          ThreadStretchWork* k) {
-  lda(c, wram_r16(w, W_HUD_PANEL_ON + 2));
+  const uint16_t second_in = wram_r16(w, W_HUD_PANEL_ON + 2);
   ran(k, TS_MAIN_NEIGHBOURS);
-  if (c->a == 0) {
+  if (second_in == 0) {
     PORT_COVER(level_ending_second_out);
     ran(k, TS_TAKEN);
     c->pc = LEVEL_ENDING_SLEEP_PC;
@@ -1241,10 +1317,10 @@ void level_ending_second(Wram* w, const Rom* rom, PortCpu* c,
     return;
   }
   PORT_COVER(level_ending_second_leaves);
-  way_out_begun(w, c, k, 2);
-  c->pc = LEVEL_ENDING_SECOND_CALL_PC;
+  way_out_begun(w, c, k, 2, LEVEL_ENDING_SECOND_CALL_PC);
 }
 
+// Carry set, the game is over; clear, the next level.
 void main_back(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
@@ -1252,11 +1328,11 @@ void main_back(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (flag(c, PORT_P_C)) {
     PORT_COVER(main_back_over);
     ran(k, TS_TAKEN);
-    c->pc = MAIN_BACK_OVER_PC;
+    stop(c, k, MAIN_BACK_OVER_PC);
     return;
   }
   PORT_COVER(main_back_next);
-  c->pc = MAIN_BACK_NEXT_PC;
+  stop(c, k, MAIN_BACK_NEXT_PC);
 }
 
 // `$80:85CD`, the level done and the screen black: carry clear.
@@ -1266,33 +1342,33 @@ void level_done(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(level_done);
   set_c(c, false);
   ran(k, TS_CLC);
-  c->pc = LEVEL_DONE_RTL_PC;
+  stop_return(c, k, LEVEL_DONE_RTL_PC);
 }
 
 // `$80:84DB`, the main thread after a level: the credits after 49, the last
-// level's ending after 48, and otherwise the screen after a level.
+// level's ending after 48, and otherwise the screen after a level. The
+// compare's flags are left.
 void level_next(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t level = wram_r16(w, W_LEVEL_NUMBER);
-  lda(c, level);
   cmp16(c, level, LEVEL_NEXT_CREDITS);
   ran(k, TS_LEVEL_NEXT);
   if (level == LEVEL_NEXT_CREDITS) {
     PORT_COVER(level_next_credits);
     ran(k, TS_TAKEN);
-    c->pc = LEVEL_NEXT_CREDITS_PC;
+    stop(c, k, LEVEL_NEXT_CREDITS_PC);
     return;
   }
   cmp16(c, level, LEVEL_NEXT_LAST);
   ran(k, TS_LEVEL_NEXT_LAST);
   if (level == LEVEL_NEXT_LAST) {
     PORT_COVER(level_next_last);
-    c->pc = LEVEL_NEXT_LAST_PC;
+    stop(c, k, LEVEL_NEXT_LAST_PC);
     return;
   }
   PORT_COVER(level_next_screen);
   ran(k, TS_TAKEN);
-  c->pc = LEVEL_NEXT_SCREEN_PC;
+  stop(c, k, LEVEL_NEXT_SCREEN_PC);
 }
 
 // `$80:8909`, the level number a step on, and back to nought past the count
@@ -1301,7 +1377,7 @@ void level_step(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   uint16_t level = (uint16_t)(wram_r16(w, W_LEVEL_NUMBER) + 1);
   cmp16(c, level, rom_word(rom, LEVEL_STEP_COUNT));
   ran(k, TS_LEVEL_STEP);
-  if (flag(c, PORT_P_Z)) {
+  if (level == rom_word(rom, LEVEL_STEP_COUNT)) {
     PORT_COVER(level_step_wraps);
     level = 0;
     set_nz16(c, level);
@@ -1310,10 +1386,10 @@ void level_step(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     PORT_COVER(level_step_on);
     ran(k, TS_TAKEN);
   }
-  c->a = level;
   wram_w16(w, W_LEVEL_NUMBER, level);
   ran(k, TS_LEVEL_STEP_STORE);
-  c->pc = LEVEL_STEP_RTL_PC;
+  c->a = level;
+  stop_return(c, k, LEVEL_STEP_RTL_PC);
 }
 
 // `$80:893A`, a tick on: the screen a step darker, and another tick, until
@@ -1322,7 +1398,6 @@ void fade_out_step(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t level = (uint16_t)(wram_r16(w, W_BRIGHTNESS_SHADOW) - 1);
   wram_w16(w, W_BRIGHTNESS_SHADOW, level);
-  set_nz16(c, level);
   ran(k, TS_FADE_OUT_STEP);
   if (!(level & 0x8000u)) {
     PORT_COVER(fade_out_darker);
@@ -1332,10 +1407,12 @@ void fade_out_step(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     return;
   }
   PORT_COVER(fade_out_black);
-  lda(c, FADE_OUT_BLANK);
   wram_w16(w, W_BRIGHTNESS_SHADOW, FADE_OUT_BLANK);
   ran(k, TS_FADE_OUT_BLANK);
-  c->pc = FADE_OUT_WAI_PC;
+  // The `WAI` and then the `RTL`.
+  c->a = FADE_OUT_BLANK;
+  set_nz16(c, FADE_OUT_BLANK);
+  stop_return(c, k, FADE_OUT_WAI_PC);
 }
 
 void game_lost(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -1344,7 +1421,7 @@ void game_lost(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(game_lost);
   set_c(c, true);
   ran(k, TS_SEC);
-  c->pc = GAME_LOST_RTL_PC;
+  stop_return(c, k, GAME_LOST_RTL_PC);
 }
 
 void stuck_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -1352,48 +1429,51 @@ void stuck_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(stuck_state_ended);
   set_page(w, c, PLAYER_DP_STATE, PLAYER_STATE_NORMAL);
   ran(k, TS_STZ_DP);
-  c->pc = STUCK_FREED_RTS_PC;
+  stop_return(c, k, STUCK_FREED_RTS_PC);
 }
 
 // The `BNE` reads the zero the caller's `LDX` left: the first player is X
-// zero.
+// zero. Each side's routine loads what it uses.
 void panel_side(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   ran(k, TS_BRANCH);
   if (flag(c, PORT_P_Z)) {
     PORT_COVER(panel_side_first);
-    c->pc = PANEL_SIDE_1_CALL_PC;
+    stop(c, k, PANEL_SIDE_1_CALL_PC);
     return;
   }
   PORT_COVER(panel_side_second);
   ran(k, TS_TAKEN);
-  c->pc = PANEL_SIDE_2_CALL_PC;
+  stop(c, k, PANEL_SIDE_2_CALL_PC);
 }
 
 // --- a player's flashing ended -----------------------------------------------
 
+// Drawn again, and back to the ordinary state, or to the second half of a
+// turn if that is what the flashing was over. The compare's carry is left.
 void flashing_end(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(player_flashing_ended);
   set_page(w, c, FLASHING_DP_FRAMES_LEFT, 0);
   set_page(w, c, FLASHING_DP_ENDS_BY, 0);
-  ldy(c, page(w, c, PLAYER_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS),
-           (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) | ACTOR_DRAW));
-  lda(c, PLAYER_STATE_NORMAL);
-  c->x = page(w, c, FLASHING_DP_UNDER);
-  cmp16(c, c->x, FLASHING_UNDER_TURNING);
+  const uint16_t record = page(w, c, PLAYER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) | ACTOR_DRAW));
+  const uint16_t under = page(w, c, FLASHING_DP_UNDER);
+  cmp16(c, under, FLASHING_UNDER_TURNING);
   ran(k, TS_FLASHING_END);
-  if (c->x == FLASHING_UNDER_TURNING) {
-    lda(c, PLAYER_STATE_TURNING_B);
+  uint16_t state = PLAYER_STATE_NORMAL;
+  if (under == FLASHING_UNDER_TURNING) {
+    state = PLAYER_STATE_TURNING_B;
+    set_nz16(c, state);
     ran(k, TS_LDA_IMM);
   } else {
     ran(k, TS_TAKEN);
   }
-  set_page(w, c, PLAYER_DP_STATE, c->a);
+  set_page(w, c, PLAYER_DP_STATE, state);
   ran(k, TS_STA_DP);
-  c->pc = FLASHING_END_CALL_PC;
+  stop(c, k, FLASHING_END_CALL_PC);
 }
 
 // --- a player shown hurt -----------------------------------------------------
@@ -1403,13 +1483,12 @@ void player_hit_show(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(player_hit_shown);
-  ldy(c, page(w, c, PLAYER_DP_RECORD));
-  push16(w, c, wram_r16(w, (uint16_t)(c->y + ACTOR_META_BANK)));
-  push16(w, c, wram_r16(w, (uint16_t)(c->y + ACTOR_META)));
-  lda(c, PLAYER_HURT_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), c->a);
+  const uint16_t record = page(w, c, PLAYER_DP_RECORD);
+  push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_META_BANK)));
+  push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_META)));
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), PLAYER_HURT_PICTURE_BANK);
   ran(k, TS_PLAYER_HIT_KEEP);
-  c->pc = PLAYER_HIT_SHOW_CALL_PC;
+  stop_nz(c, k, PLAYER_HIT_SHOW_CALL_PC, PLAYER_HURT_PICTURE_BANK);
 }
 
 // `$80:D070`: the list has played, and it comes off again.
@@ -1417,19 +1496,19 @@ void player_hit_shown(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(player_hit_back);
-  ldy(c, page(w, c, PLAYER_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), pull16(w, c));
-  lda(c, pull16(w, c));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), c->a);
+  const uint16_t record = page(w, c, PLAYER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_META), pull16(w, c));
+  const uint16_t bank = pull16(w, c);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), bank);
   set_page(w, c, PLAYER_DP_16, 0);
   set_page(w, c, PLAYER_DP_50, 0);
   ran(k, TS_PLAYER_HIT_BACK);
-  c->pc = PLAYER_HIT_SHOWN_CALL_PC;
+  stop_nz(c, k, PLAYER_HIT_SHOWN_CALL_PC, bank);
 }
 
 // `$81:9A3E`: one that comes in over the top. Its place is just below the
 // top of the screen, and the ground and the level's edges are asked about it
-// before anything is made.
+// before anything is made: `$80:AE14` reads X and Y.
 void martian_arrival_enter(Wram* w, const Rom* rom, PortCpu* c,
                            ThreadStretchWork* k) {
   (void)rom;
@@ -1437,12 +1516,15 @@ void martian_arrival_enter(Wram* w, const Rom* rom, PortCpu* c,
   push16(w, c, MARTIAN_PLACE_RETURN);
   ran(k, TS_JSR);
   set_c(c, false);
-  lda(c, adc16(c, wram_r16(w, W_CAMERA_Y), MARTIAN_ARRIVAL_BELOW_TOP));
-  set_page(w, c, MARTIAN_DP_SHOT_Y, c->a);
-  ldy(c, c->a);
-  ldx(c, page(w, c, MARTIAN_DP_SHOT_X));
+  const uint16_t y =
+      adc16(c, wram_r16(w, W_CAMERA_Y), MARTIAN_ARRIVAL_BELOW_TOP);
+  set_page(w, c, MARTIAN_DP_SHOT_Y, y);
+  const uint16_t x = page(w, c, MARTIAN_DP_SHOT_X);
   ran(k, TS_ARRIVAL_PLACE);
-  c->pc = MARTIAN_PLACE_GROUND_PC;
+  c->x = x;
+  c->y = y;
+  set_nz16(c, x);
+  stop_with(c, k, MARTIAN_PLACE_GROUND_PC, TS_READS_X | TS_READS_Y);
 }
 
 // The place is no good, and the thread ends with nothing made.
@@ -1452,9 +1534,10 @@ static void arrival_refused(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_RTS);
   ran(k, TS_BRANCH);
   ran(k, TS_TAKEN);
-  c->pc = MARTIAN_ARRIVAL_NONE_PC;
+  stop_return(c, k, MARTIAN_ARRIVAL_NONE_PC);
 }
 
+// In the ground, refused; otherwise the level's edges.
 void martian_arrival_grounded(Wram* w, const Rom* rom, PortCpu* c,
                               ThreadStretchWork* k) {
   (void)rom;
@@ -1462,12 +1545,13 @@ void martian_arrival_grounded(Wram* w, const Rom* rom, PortCpu* c,
     arrival_refused(w, c, k);
     return;
   }
-  ldx(c, page(w, c, MARTIAN_DP_SHOT_X));
-  ldy(c, page(w, c, MARTIAN_DP_SHOT_Y));
   ran(k, TS_LDX_LDY_DP);
-  c->pc = MARTIAN_PLACE_EDGE_PC;
+  stop_xy(c, k, MARTIAN_PLACE_EDGE_PC, page(w, c, MARTIAN_DP_SHOT_X),
+          page(w, c, MARTIAN_DP_SHOT_Y));
 }
 
+// Off the level, refused; otherwise its weight, and to the `JSR` that asks
+// for a record.
 void martian_arrival_placed(Wram* w, const Rom* rom, PortCpu* c,
                             ThreadStretchWork* k) {
   (void)rom;
@@ -1479,11 +1563,12 @@ void martian_arrival_placed(Wram* w, const Rom* rom, PortCpu* c,
   pull16(w, c);
   ran(k, TS_ARRIVAL_FREE);
   ran(k, TS_BRANCH);
-  load_up(w, c, MARTIAN_LOAD);
+  const uint16_t load = load_up(w, c, MARTIAN_LOAD);
   ran(k, TS_MARTIAN_ENTER);
-  c->pc = MARTIAN_ARRIVAL_BEGIN_CALL_PC;
+  stop_nz(c, k, MARTIAN_ARRIVAL_BEGIN_CALL_PC, load);
 }
 
+// It arrives, after a sleep.
 void martian_arrival_begun(Wram* w, const Rom* rom, PortCpu* c,
                            ThreadStretchWork* k) {
   (void)rom;
@@ -1492,9 +1577,8 @@ void martian_arrival_begun(Wram* w, const Rom* rom, PortCpu* c,
   set_page(w, c, MARTIAN_DP_SIDE_TIMER, 0);
   set_page(w, c, MARTIAN_DP_SIDE, 0);
   ran(k, TS_ARRIVAL_STATE);
-  lda(c, MARTIAN_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = MARTIAN_ARRIVAL_YIELD_PC;
+  stop_a(c, k, MARTIAN_ARRIVAL_YIELD_PC, MARTIAN_YIELD_TICKS);
 }
 
 // --- the walk's square -------------------------------------------------------
@@ -1521,39 +1605,38 @@ void square_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, SQUARE_DP_MIDDLE_Y, middle_y);
   set_c(c, false);
   set_page(w, c, SQUARE_DP_BOTTOM, adc16(c, middle_y, SQUARE_BELOW_MIDDLE));
-  lda(c, page(w, c, SQUARE_DP_SLOT));
-  set_page(w, c, SQUARE_DP_SLOT_KEPT, c->a);
+  set_page(w, c, SQUARE_DP_SLOT_KEPT, page(w, c, SQUARE_DP_SLOT));
   set_page(w, c, SQUARE_DP_DONE, 0);
   pull16(w, c);
   ran(k, TS_JSR);
   ran(k, TS_SQUARE_BAND);
 
   push16(w, c, (uint16_t)(SQUARE_HANDLER_CALL_PC + 2));
-  lda(c, SQUARE_HANDLER);
-  set_page(w, c, SQUARE_DP_HANDLER, c->a);
+  set_page(w, c, SQUARE_DP_HANDLER, SQUARE_HANDLER);
   pull16(w, c);
   ran(k, TS_JSR);
   ran(k, TS_SQUARE_HANDLER);
 
-  lda(c, SQUARE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SQUARE_YIELD_PC;
+  stop_a(c, k, SQUARE_YIELD_PC, SQUARE_TICKS);
 }
 
 // Is either player on this side of an edge of the band? Below the top is
 // carry set, and above the bottom carry clear. Each is asked in turn, and
-// a player not in the game is passed over.
+// a player not in the game is passed over. N, Z and C are the last test's,
+// and Y the last player asked about, which the square's `RTL` keeps.
 static bool either_player(const Wram* w, PortCpu* c, ThreadStretchWork* k,
                           uint16_t edge, bool carry_wanted) {
   for (int i = 0; i < 2; i++) {
-    ldy(c, wram_r16(w, (uint16_t)(W_SQUARE_PLAYERS + 2 * i)));
+    const uint16_t who = wram_r16(w, (uint16_t)(W_SQUARE_PLAYERS + 2 * i));
+    c->y = who;
+    set_nz16(c, who);
     ran(k, TS_SQUARE_WHO);
-    if (c->y == 0) {
+    if (who == 0) {
       ran(k, TS_TAKEN);
       continue;
     }
-    lda(c, wram_r16(w, (uint16_t)(c->y + ACTOR_Y)));
-    cmp16(c, c->a, edge);
+    cmp16(c, wram_r16(w, (uint16_t)(who + ACTOR_Y)), edge);
     ran(k, TS_SQUARE_ROW);
     if (flag(c, PORT_P_C) == carry_wanted) {
       ran(k, TS_TAKEN);
@@ -1575,8 +1658,7 @@ static void square_ends(Wram* w, PortCpu* c, ThreadStretchWork* k);
 void square_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, SQUARE_PASS_RETURN);
-  lda(c, (uint16_t)(page(w, c, SQUARE_DP_HANDLER) - 1));
-  push16(w, c, c->a);
+  push16(w, c, (uint16_t)(page(w, c, SQUARE_DP_HANDLER) - 1));
   pull16(w, c);
   ran(k, TS_SQUARE_CALL);
 
@@ -1592,40 +1674,39 @@ void square_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (!held) {
     PORT_COVER(square_left);
     ran(k, TS_JMP);
-    c->pc = SQUARE_LEFT_PC;
+    stop(c, k, SQUARE_LEFT_PC);
     return;
   }
   ran(k, TS_TAKEN);
   pull16(w, c);
   ran(k, TS_RTS);
 
-  lda(c, page(w, c, SQUARE_DP_DONE));
+  const uint16_t done = page(w, c, SQUARE_DP_DONE);
   ran(k, TS_SQUARE_DONE);
-  if (c->a != 0) {
+  if (done != 0) {
     PORT_COVER(square_done);
     square_ends(w, c, k);
     return;
   }
   PORT_COVER(square_held);
   ran(k, TS_TAKEN);
-  lda(c, SQUARE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SQUARE_YIELD_PC;
+  stop_a(c, k, SQUARE_YIELD_PC, SQUARE_TICKS);
 }
 
 // --- a bonus object flying off -----------------------------------------------
 
 // `$82:E0BF`, with the record in A and in Y. The table is read through the
-// data bank, which is the thread's.
+// data bank, which is the thread's. The `ASL` of the kind leaves C.
 void flyoff_dress(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, FLYOFF_DP_RECORD, c->a);
   const uint16_t record = c->y;
   wram_w16(w, (uint16_t)(record + ACTOR_X), page(w, c, FLYOFF_DP_X));
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), page(w, c, FLYOFF_DP_Y));
-  c->x = asl16(c, page(w, c, FLYOFF_DP_KIND));
+  const uint16_t at = asl16(c, page(w, c, FLYOFF_DP_KIND));
   wram_w16(w, (uint16_t)(record + ACTOR_META),
-           rom_word(rom, FLYOFF_PICTURES + c->x));
+           rom_word(rom, FLYOFF_PICTURES + at));
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), FLYOFF_PICTURE_BANK);
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD),
            wram_r16(w, W_SCHED_CUR_TASK));
@@ -1634,72 +1715,69 @@ void flyoff_dress(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       FLYOFF_FLAGS));
   // No handler: `LDA #$0000 : TAY`.
-  c->a = 0;
-  ldy(c, 0);
   ran(k, TS_FLYOFF_DRESS);
-  c->pc = FLYOFF_HANDLER_PC;
+  stop_ay(c, k, FLYOFF_HANDLER_PC, 0, 0);
 }
 
-// `$82:E102`, with the draw in A.
+// `$82:E102`, with the draw in A: one of four diagonals, and a tick's sleep.
 void flyoff_way(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->a = (uint16_t)(c->a & (FLYOFF_DIAGONALS - 1));
-  c->a = asl16(c, asl16(c, c->a));
-  set_page(w, c, FLYOFF_DP_STEP_AT, c->a);
+  const uint16_t way = (uint16_t)(c->a & (FLYOFF_DIAGONALS - 1));
+  set_page(w, c, FLYOFF_DP_STEP_AT, asl16(c, asl16(c, way)));
   set_page(w, c, FLYOFF_DP_TICKS_LEFT, FLYOFF_TICKS);
   ran(k, TS_FLYOFF_WAY);
-  lda(c, 1);
   ran(k, TS_LDA_IMM);
-  c->pc = FLYOFF_YIELD_PC;
+  stop_a(c, k, FLYOFF_YIELD_PC, 0x0001);
 }
 
-// `$82:E115`: a step along the diagonal, and the count.
+// `$82:E115`: a step along the diagonal, and the count. At its end the
+// record is let go, which reads A: `LDA $08` again, after the stores.
 void flyoff_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  c->y = page(w, c, FLYOFF_DP_RECORD);
-  c->x = page(w, c, FLYOFF_DP_STEP_AT);
+  const uint16_t record = page(w, c, FLYOFF_DP_RECORD);
+  const uint16_t at = page(w, c, FLYOFF_DP_STEP_AT);
   set_c(c, false);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_X),
-           adc16(c, wram_r16(w, (uint16_t)(c->y + ACTOR_X)),
-                 rom_word(rom, FLYOFF_STEPS + c->x)));
+  wram_w16(w, (uint16_t)(record + ACTOR_X),
+           adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)),
+                 rom_word(rom, FLYOFF_STEPS + at)));
   set_c(c, false);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_Y),
-           adc16(c, wram_r16(w, (uint16_t)(c->y + ACTOR_Y)),
-                 rom_word(rom, FLYOFF_STEPS + c->x + 2)));
+  wram_w16(w, (uint16_t)(record + ACTOR_Y),
+           adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)),
+                 rom_word(rom, FLYOFF_STEPS + at + 2)));
   const uint16_t left = (uint16_t)(page(w, c, FLYOFF_DP_TICKS_LEFT) - 1);
   set_page(w, c, FLYOFF_DP_TICKS_LEFT, left);
   ran(k, TS_FLYOFF_STEP);
   if (left & 0x8000u) {
     PORT_COVER(flyoff_gone);
-    lda(c, page(w, c, FLYOFF_DP_RECORD));
     ran(k, TS_FLYOFF_END);
-    c->pc = FLYOFF_FREE_PC;
+    stop_a(c, k, FLYOFF_FREE_PC, page(w, c, FLYOFF_DP_RECORD));
     return;
   }
   PORT_COVER(flyoff_on);
   ran(k, TS_TAKEN);
-  lda(c, 1);
   ran(k, TS_LDA_IMM);
-  c->pc = FLYOFF_YIELD_PC;
+  stop_a(c, k, FLYOFF_YIELD_PC, 0x0001);
 }
 
 // --- a frozen creature -------------------------------------------------------
 
-// `$81:84D6`.
+// `$81:84D6`: its attributes set, what touches it kept on the stack and
+// replaced by the frozen id, and a sleep.
 void freeze_begin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  c->y = page(w, c, FREEZE_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS),
-           (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) |
+  const uint16_t record = page(w, c, FREEZE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       ACTOR_ATTR_SET));
-  push16(w, c, wram_r16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID)));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), FREEZE_COLLIDE_ID);
+  push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_COLLIDE_ID)));
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), FREEZE_COLLIDE_ID);
   ran(k, TS_FREEZE_BEGIN);
-  lda(c, FREEZE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = FREEZE_YIELD_PC;
+  stop_a(c, k, FREEZE_YIELD_PC, FREEZE_TICKS);
 }
 
-// `$81:84F2`.
+// `$81:84F2`: a hit counted off, and another sleep; with none left, its
+// attributes and what touches it back, and the `RTL` with Y the record and
+// A that id.
 void freeze_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t left = (uint16_t)(page(w, c, FREEZE_DP_HITS) - 1);
@@ -1708,34 +1786,35 @@ void freeze_pass(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if ((left & 0x8000u) == 0) {
     PORT_COVER(freeze_held);
     ran(k, TS_TAKEN);
-    lda(c, FREEZE_TICKS);
     ran(k, TS_LDA_IMM);
-    c->pc = FREEZE_YIELD_PC;
+    stop_a(c, k, FREEZE_YIELD_PC, FREEZE_TICKS);
     return;
   }
   PORT_COVER(freeze_over);
-  c->y = page(w, c, FREEZE_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS),
-           (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) &
+  const uint16_t record = page(w, c, FREEZE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) &
                       ~ACTOR_ATTR_SET));
-  lda(c, pull16(w, c));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), c->a);
+  const uint16_t id = pull16(w, c);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), id);
   ran(k, TS_FREEZE_END);
-  c->pc = FREEZE_OVER_PC;
+  c->a = id;
+  c->y = record;
+  set_nz16(c, id);
+  stop_return(c, k, FREEZE_OVER_PC);
 }
 
 // --- the hoverer -------------------------------------------------------------
 
-static void draw(Wram* w, PortCpu* c, ThreadStretchWork* k);
+static uint16_t draw(Wram* w, PortCpu* c, ThreadStretchWork* k);
 
 // `$83:B7F6`: its weight, and its mark asked to be cleared.
 void hover_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(hover_begun);
   load_up(w, c, HOVER_LOAD);
-  lda(c, page(w, c, HOVER_DP_MARK));
   ran(k, TS_HOVER_ENTER);
-  c->pc = HOVER_MARK_CALL_PC;
+  stop_a(c, k, HOVER_MARK_CALL_PC, page(w, c, HOVER_DP_MARK));
 }
 
 // `$83:B806`: `JSR $B797`, which asks for its record first thing.
@@ -1743,23 +1822,20 @@ void hover_marked(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, HOVER_MADE_RETURN);
   ran(k, TS_JSR);
-  c->pc = HOVER_ALLOC_PC;
+  stop(c, k, HOVER_ALLOC_PC);
 }
 
-// `$83:B765`: its one state again, and a count of ticks drawn, and the other
-// way across. Returns to whatever `JSR` or branch came here, by `RTS`.
+// `$83:B765`: its one state again, a count of ticks drawn, and the other
+// way across. Returns to whatever `JSR` or branch came here, by `RTS`. The
+// sum leaves C and V.
 static void hover_wander(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, HOVER_STATE);
-  set_page(w, c, HOVER_DP_STATE, c->a);
+  set_page(w, c, HOVER_DP_STATE, HOVER_STATE);
   ran(k, TS_HOVER_WANDER_A);
-  draw(w, c, k);
-  lda(c, (uint16_t)(c->a & HOVER_WANDER_MASK));
+  const uint16_t drawn = draw(w, c, k);
   set_c(c, false);
-  lda(c, adc16(c, c->a, HOVER_WANDER_LEAST));
-  set_page(w, c, HOVER_DP_TICKS_LEFT, c->a);
-  lda(c, (uint16_t)~page(w, c, HOVER_DP_SPEED));
-  lda(c, (uint16_t)(c->a + 1));
-  set_page(w, c, HOVER_DP_SPEED, c->a);
+  set_page(w, c, HOVER_DP_TICKS_LEFT,
+           adc16(c, (uint16_t)(drawn & HOVER_WANDER_MASK), HOVER_WANDER_LEAST));
+  set_page(w, c, HOVER_DP_SPEED, (uint16_t)(0 - page(w, c, HOVER_DP_SPEED)));
   pull16(w, c);
   ran(k, TS_HOVER_WANDER_B);
 }
@@ -1767,9 +1843,8 @@ static void hover_wander(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 // `$83:B80C`: nobody has hit it yet this tick, and it sleeps two.
 static void hover_sleep(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, HOVER_DP_HIT_BY, 0);
-  lda(c, HOVER_TICKS);
   ran(k, TS_HOVER_LOOP);
-  c->pc = HOVER_YIELD_PC;
+  stop_a(c, k, HOVER_YIELD_PC, HOVER_TICKS);
 }
 
 // `$83:B7EF`'s part of `$83:B79B`: the record, where it was begun, drawn,
@@ -1778,16 +1853,15 @@ static void hover_sleep(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 void hover_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(hover_made);
-  set_page(w, c, HOVER_DP_RECORD, c->a);
-  ldy(c, c->a);
-  const uint16_t record = c->y;
-  lda(c, page(w, c, HOVER_DP_SPAWN_X));
-  set_page(w, c, HOVER_DP_X, c->a);
-  wram_w16(w, (uint16_t)(record + ACTOR_X), c->a);
+  const uint16_t record = c->a;
+  set_page(w, c, HOVER_DP_RECORD, record);
+  const uint16_t x = page(w, c, HOVER_DP_SPAWN_X);
+  set_page(w, c, HOVER_DP_X, x);
+  wram_w16(w, (uint16_t)(record + ACTOR_X), x);
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
-  lda(c, page(w, c, HOVER_DP_SPAWN_Y));
-  set_page(w, c, HOVER_DP_Y, c->a);
-  wram_w16(w, (uint16_t)(record + ACTOR_Y), c->a);
+  const uint16_t y = page(w, c, HOVER_DP_SPAWN_Y);
+  set_page(w, c, HOVER_DP_Y, y);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
   wram_w16(w, (uint16_t)(record + ACTOR_META), HOVER_PICTURE);
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), HOVER_PICTURE_BANK);
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD), wram_r16(w, W_SCHED_CUR_TASK));
@@ -1802,9 +1876,10 @@ void hover_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, HOVER_DP_FATE, 0);
   set_page(w, c, HOVER_DP_TICKS_LEFT, 0);
   set_page(w, c, HOVER_DP_SPEED, HOVER_SPEED);
-  c->a = HOVER_HANDLER;
-  ldy(c, HOVER_BANK);
   ran(k, TS_HOVER_MADE);
+  c->a = HOVER_HANDLER;
+  c->y = HOVER_BANK;
+  set_nz16(c, HOVER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   pull16(w, c);  // its `RTS`, to `$B809`
@@ -1834,7 +1909,6 @@ static void hover_moved(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   }
   const uint16_t left = (uint16_t)(page(w, c, HOVER_DP_TICKS_LEFT) - 1);
   set_page(w, c, HOVER_DP_TICKS_LEFT, left);
-  set_nz16(c, left);
   ran(k, TS_HOVER_COUNT);
   if (left & 0x8000u) {
     PORT_COVER(hover_turned);
@@ -1848,41 +1922,46 @@ static void hover_moved(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   hover_tail(w, c, k);
 }
 
+// Its weight given back, and its record to be freed, which reads A. The
+// difference leaves C and V.
+static void hover_freed(Wram* w, PortCpu* c, ThreadStretchWork* k) {
+  set_c(c, true);
+  wram_w16(w, W_SPAWN_LOAD, sbc16(c, wram_r16(w, W_SPAWN_LOAD), HOVER_LOAD));
+  ran(k, TS_HOVER_ENDED);
+  stop_a(c, k, HOVER_FREE_PC, page(w, c, HOVER_DP_RECORD));
+}
+
 static void hover_tail(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   // `$B81D  JSR $B876`.
   push16(w, c, 0xb81fu);
   ran(k, TS_JSR);
-  ldy(c, page(w, c, HOVER_DP_RECORD));
-  lda(c, page(w, c, HOVER_DP_X));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_X), c->a);
-  lda(c, page(w, c, HOVER_DP_Y));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_Y), c->a);
+  const uint16_t record = page(w, c, HOVER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_X), page(w, c, HOVER_DP_X));
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), page(w, c, HOVER_DP_Y));
   pull16(w, c);
   ran(k, TS_HOVER_PLACE);
-  lda(c, page(w, c, HOVER_DP_FATE));
+  const uint16_t fate = page(w, c, HOVER_DP_FATE);
   ran(k, TS_HOVER_FATE);
-  if (c->a == 0) {
+  if (fate == 0) {
     ran(k, TS_TAKEN);
     hover_sleep(w, c, k);
     return;
   }
   PORT_COVER(hover_died);
-  ldx(c, HOVER_WORTH);
-  lda(c, page(w, c, HOVER_DP_HIT_BY));
+  const uint16_t hit_by = page(w, c, HOVER_DP_HIT_BY);
   ran(k, TS_HOVER_DEAD);
-  if (c->a != 0) {
-    c->pc = HOVER_SCORE_CALL_PC;
+  if (hit_by != 0) {
+    // `$80:C7D9` reads X and the sign A was loaded with.
+    c->x = HOVER_WORTH;
+    c->a = hit_by;
+    set_nz16(c, hit_by);
+    stop_with(c, k, HOVER_SCORE_CALL_PC, TS_READS_A | TS_READS_X);
     return;
   }
   ran(k, TS_TAKEN);
   // `$83:B84B`, reached by the branch rather than from the pictures. Its
   // `BMI` cannot be taken: the stretch was not taken on without the weight.
-  set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), HOVER_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, HOVER_DP_RECORD));
-  ran(k, TS_HOVER_ENDED);
-  c->pc = HOVER_FREE_PC;
+  hover_freed(w, c, k);
 }
 
 // `$83:B815`: its state called with the loop's return under it, which is
@@ -1890,82 +1969,78 @@ static void hover_tail(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 void hover_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, HOVER_LOOP_RETURN);
-  lda(c, page(w, c, HOVER_DP_STATE));
-  lda(c, (uint16_t)(c->a - 1));
-  push16(w, c, c->a);
+  push16(w, c, (uint16_t)(page(w, c, HOVER_DP_STATE) - 1));
   pull16(w, c);
   ran(k, TS_HOVER_WOKE);
   push16(w, c, HOVER_LOOK_RETURN);
   ran(k, TS_JSR);
-  lda(c, HOVER_RANGE);
-  ldx(c, page(w, c, HOVER_DP_X));
-  ldy(c, page(w, c, HOVER_DP_Y));
   ran(k, TS_HOVER_LOOK);
-  c->pc = HOVER_RANGE_CALL_PC;
+  stop_axy(c, k, HOVER_RANGE_CALL_PC, HOVER_RANGE, page(w, c, HOVER_DP_X),
+           page(w, c, HOVER_DP_Y));
 }
 
 // `$83:B786`: the place across it means to go, and `JSR $B699`, which asks
 // the ground at the height it means to go first.
 static void hover_step(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, HOVER_DP_X));
   set_c(c, false);
-  lda(c, adc16(c, c->a, page(w, c, HOVER_DP_SPEED)));
-  set_page(w, c, HOVER_DP_NEXT_X, c->a);
+  set_page(w, c, HOVER_DP_NEXT_X,
+           adc16(c, page(w, c, HOVER_DP_X), page(w, c, HOVER_DP_SPEED)));
   ran(k, TS_HOVER_STEP);
   push16(w, c, HOVER_MOVE_RETURN);
   ran(k, TS_JSR);
-  ldx(c, page(w, c, HOVER_DP_X));
-  ldy(c, page(w, c, HOVER_DP_NEXT_Y));
   ran(k, TS_HOVER_GROUND_Y);
-  c->pc = HOVER_GROUND_Y_CALL_PC;
+  stop_xy(c, k, HOVER_GROUND_Y_CALL_PC, page(w, c, HOVER_DP_X),
+          page(w, c, HOVER_DP_NEXT_Y));
 }
 
-// `$83:B6D9`: whoever is in range. Its way across toward them when they are
-// `$50` or further, and its height to keep 50 to 70 above them. Then
-// `JSR $B71B`: a draw, and with them close across under it, the drop.
+// `$83:B6D9`: whoever is in range, in A, and X how far across they are. Its
+// way across toward them when they are `$50` or further, and its height to
+// keep 50 to 70 above them. Then `JSR $B71B`: a draw, and with them close
+// across under it, the drop. The draw reads the carry the tests left.
 void hover_ranged(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  ldy(c, c->a);
+  const uint16_t whom = c->a;
   ran(k, TS_HOVER_FOUND);
-  if (c->y == 0) {
+  if (whom == 0) {
     ran(k, TS_TAKEN);
   } else {
     PORT_COVER(hover_found);
-    set_page(w, c, HOVER_DP_TARGET, c->y);
-    cmp16(c, c->x, HOVER_FAR);
+    set_page(w, c, HOVER_DP_TARGET, whom);
+    const uint16_t across = c->x;
+    cmp16(c, across, HOVER_FAR);
     ran(k, TS_HOVER_NEAR_X);
-    if (c->x < HOVER_FAR) {
+    if (across < HOVER_FAR) {
       ran(k, TS_TAKEN);
     } else {
-      ldx(c, HOVER_SPEED);
-      lda(c, wram_r16(w, (uint16_t)(c->y + ACTOR_X)));
-      cmp16(c, c->a, page(w, c, HOVER_DP_X));
+      cmp16(c, wram_r16(w, (uint16_t)(whom + ACTOR_X)),
+            page(w, c, HOVER_DP_X));
       ran(k, TS_HOVER_AIM);
+      uint16_t speed = HOVER_SPEED;
       if (flag(c, PORT_P_C)) {
         ran(k, TS_TAKEN);
       } else {
-        ldx(c, (uint16_t)(0 - HOVER_SPEED));
+        speed = (uint16_t)(0 - HOVER_SPEED);
         ran(k, TS_HOVER_AIM_LEFT);
       }
-      set_page(w, c, HOVER_DP_SPEED, c->x);
+      set_page(w, c, HOVER_DP_SPEED, speed);
       ran(k, TS_HOVER_SPEED);
     }
-    lda(c, wram_r16(w, (uint16_t)(c->y + ACTOR_Y)));
     set_c(c, true);
-    lda(c, sbc16(c, c->a, page(w, c, HOVER_DP_Y)));
+    const uint16_t below = sbc16(c, wram_r16(w, (uint16_t)(whom + ACTOR_Y)),
+                                 page(w, c, HOVER_DP_Y));
     ran(k, TS_HOVER_HEIGHT);
     int way = 0;  // -1 up, +1 down
-    if (c->a & 0x8000u) {
+    if (below & 0x8000u) {
       ran(k, TS_HOVER_ABOVE);
       way = -1;
     } else {
       ran(k, TS_TAKEN);
-      cmp16(c, c->a, HOVER_LOW);
+      cmp16(c, below, HOVER_LOW);
       ran(k, TS_HOVER_LOW);
       if (!flag(c, PORT_P_C)) {
         ran(k, TS_TAKEN);
         way = -1;
       } else {
-        cmp16(c, c->a, HOVER_HIGH);
+        cmp16(c, below, HOVER_HIGH);
         ran(k, TS_HOVER_HIGH);
         if (flag(c, PORT_P_C)) {
           ran(k, TS_TAKEN);
@@ -1974,10 +2049,10 @@ void hover_ranged(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
       }
     }
     if (way != 0) {
-      lda(c, page(w, c, HOVER_DP_Y));
-      set_c(c, way > 0 ? false : true);
-      lda(c, way > 0 ? adc16(c, c->a, HOVER_RISE) : sbc16(c, c->a, HOVER_RISE));
-      set_page(w, c, HOVER_DP_NEXT_Y, c->a);
+      const uint16_t y = page(w, c, HOVER_DP_Y);
+      set_c(c, way < 0);
+      set_page(w, c, HOVER_DP_NEXT_Y,
+               way > 0 ? adc16(c, y, HOVER_RISE) : sbc16(c, y, HOVER_RISE));
       ran(k, way > 0 ? TS_HOVER_DOWN : TS_HOVER_UP);
     }
   }
@@ -1988,25 +2063,24 @@ void hover_ranged(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, HOVER_AIM_RETURN);
   ran(k, TS_JSR);
   ran(k, TS_HOVER_DRAW_CALL);
-  draw(w, c, k);
-  cmp16(c, c->a, HOVER_DROP_ODDS);
+  cmp16(c, draw(w, c, k), HOVER_DROP_ODDS);
   ran(k, TS_HOVER_DRAWN);
   bool drops = false;
   if (!flag(c, PORT_P_C)) {
-    ldy(c, page(w, c, HOVER_DP_TARGET));
-    lda(c, bus_r16(w, rom, (uint32_t)HOVER_BANK << 16 |
-                               (uint16_t)(c->y + ACTOR_X)));
+    const uint16_t target = page(w, c, HOVER_DP_TARGET);
     set_c(c, true);
-    lda(c, sbc16(c, c->a, page(w, c, HOVER_DP_X)));
+    uint16_t under = sbc16(c,
+                           bus_r16(w, rom, (uint32_t)HOVER_BANK << 16 |
+                                               (uint16_t)(target + ACTOR_X)),
+                           page(w, c, HOVER_DP_X));
     ran(k, TS_HOVER_UNDER);
-    if (c->a & 0x8000u) {
-      lda(c, (uint16_t)~c->a);
-      lda(c, (uint16_t)(c->a + 1));
+    if (under & 0x8000u) {
+      under = (uint16_t)(0 - under);
       ran(k, TS_HOVER_NEGATE);
     } else {
       ran(k, TS_TAKEN);
     }
-    cmp16(c, c->a, HOVER_DROP_ACROSS);
+    cmp16(c, under, HOVER_DROP_ACROSS);
     ran(k, TS_HOVER_CLOSE);
     drops = !flag(c, PORT_P_C);
   }
@@ -2018,18 +2092,14 @@ void hover_ranged(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     return;
   }
   PORT_COVER(hover_drops);
-  ldy(c, page(w, c, HOVER_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), HOVER_DROP_PICTURE);
-  lda(c, page(w, c, HOVER_DP_X));
-  set_page(w, c, HOVER_DP_SPAWN_X, c->a);
-  lda(c, page(w, c, HOVER_DP_Y));
+  const uint16_t record = page(w, c, HOVER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_META), HOVER_DROP_PICTURE);
+  set_page(w, c, HOVER_DP_SPAWN_X, page(w, c, HOVER_DP_X));
   set_c(c, false);
-  lda(c, adc16(c, c->a, HOVER_DROP_BELOW));
-  set_page(w, c, HOVER_DP_SPAWN_Y, c->a);
-  c->a = (uint16_t)DROP_PC;
-  ldy(c, HOVER_BANK);
+  set_page(w, c, HOVER_DP_SPAWN_Y,
+           adc16(c, page(w, c, HOVER_DP_Y), HOVER_DROP_BELOW));
   ran(k, TS_HOVER_DROP);
-  c->pc = HOVER_DROP_CALL_PC;
+  stop_ay(c, k, HOVER_DROP_CALL_PC, (uint16_t)DROP_PC, HOVER_BANK);
 }
 
 // `$83:B755`: six ticks with its other picture.
@@ -2037,18 +2107,16 @@ void hover_dropped(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, HOVER_DROP_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = HOVER_DROP_YIELD_PC;
+  stop_a(c, k, HOVER_DROP_YIELD_PC, HOVER_DROP_TICKS);
 }
 
 // `$83:B75C`: its own picture back, the aim's `RTS`, and on to its move.
 void hover_drop_woke(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, HOVER_DP_RECORD));
-  lda(c, HOVER_PICTURE);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
+  wram_w16(w, (uint16_t)(page(w, c, HOVER_DP_RECORD) + ACTOR_META),
+           HOVER_PICTURE);
   pull16(w, c);
   ran(k, TS_HOVER_DROP_WOKE);
   hover_step(w, c, k);
@@ -2056,10 +2124,9 @@ void hover_drop_woke(Wram* w, const Rom* rom, PortCpu* c,
 
 // `$83:B6B3`: the ground at the place across, at the height it now has.
 static void hover_ask_across(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  ldx(c, page(w, c, HOVER_DP_NEXT_X));
-  ldy(c, page(w, c, HOVER_DP_Y));
   ran(k, TS_HOVER_GROUND_X);
-  c->pc = HOVER_GROUND_X_CALL_PC;
+  stop_xy(c, k, HOVER_GROUND_X_CALL_PC, page(w, c, HOVER_DP_NEXT_X),
+          page(w, c, HOVER_DP_Y));
 }
 
 // `$83:B6A1`: the ground up or down. Clear, then is anything there?
@@ -2072,11 +2139,9 @@ void hover_ground_y(Wram* w, const Rom* rom, PortCpu* c,
     hover_ask_across(w, c, k);
     return;
   }
-  lda(c, page(w, c, HOVER_DP_RECORD));
-  ldx(c, page(w, c, HOVER_DP_X));
-  ldy(c, page(w, c, HOVER_DP_NEXT_Y));
   ran(k, TS_HOVER_THING_Y_ASK);
-  c->pc = HOVER_THING_Y_CALL_PC;
+  stop_axy(c, k, HOVER_THING_Y_CALL_PC, page(w, c, HOVER_DP_RECORD),
+           page(w, c, HOVER_DP_X), page(w, c, HOVER_DP_NEXT_Y));
 }
 
 // `$83:B6AD`: nothing there either, and it rises or sinks.
@@ -2087,8 +2152,7 @@ void hover_thing_y(Wram* w, const Rom* rom, PortCpu* c,
   if (flag(c, PORT_P_C)) {
     ran(k, TS_TAKEN);
   } else {
-    lda(c, page(w, c, HOVER_DP_NEXT_Y));
-    set_page(w, c, HOVER_DP_Y, c->a);
+    set_page(w, c, HOVER_DP_Y, page(w, c, HOVER_DP_NEXT_Y));
     ran(k, TS_HOVER_RISE);
   }
   hover_ask_across(w, c, k);
@@ -2104,11 +2168,9 @@ void hover_ground_x(Wram* w, const Rom* rom, PortCpu* c,
     hover_moved(w, c, k);
     return;
   }
-  lda(c, page(w, c, HOVER_DP_RECORD));
-  ldx(c, page(w, c, HOVER_DP_NEXT_X));
-  ldy(c, page(w, c, HOVER_DP_Y));
   ran(k, TS_HOVER_THING_X_ASK);
-  c->pc = HOVER_THING_X_CALL_PC;
+  stop_axy(c, k, HOVER_THING_X_CALL_PC, page(w, c, HOVER_DP_RECORD),
+           page(w, c, HOVER_DP_NEXT_X), page(w, c, HOVER_DP_Y));
 }
 
 // `$83:B6C7`: nothing there either, and it goes across.
@@ -2119,8 +2181,7 @@ void hover_thing_x(Wram* w, const Rom* rom, PortCpu* c,
   if (flag(c, PORT_P_C)) {
     ran(k, TS_TAKEN);
   } else {
-    lda(c, page(w, c, HOVER_DP_NEXT_X));
-    set_page(w, c, HOVER_DP_X, c->a);
+    set_page(w, c, HOVER_DP_X, page(w, c, HOVER_DP_NEXT_X));
     ran(k, TS_HOVER_STEP_X);
   }
   hover_moved(w, c, k);
@@ -2130,12 +2191,11 @@ void hover_thing_x(Wram* w, const Rom* rom, PortCpu* c,
 // pictures, and the sound.
 void hover_scored(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, HOVER_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), 0);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), HOVER_PICTURE_BANK);
-  lda(c, HOVER_DEATH_SFX);
+  const uint16_t record = page(w, c, HOVER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), 0);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), HOVER_PICTURE_BANK);
   ran(k, TS_HOVER_SCORED);
-  c->pc = HOVER_SOUND_CALL_PC;
+  stop_a(c, k, HOVER_SOUND_CALL_PC, HOVER_DEATH_SFX);
 }
 
 // `$83:B844`: its last pictures.
@@ -2143,86 +2203,74 @@ void hover_sounded(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, HOVER_LAST_PICTURES);
   ran(k, TS_LDA_IMM);
-  c->pc = HOVER_PICTURES_CALL_PC;
+  stop_a(c, k, HOVER_PICTURES_CALL_PC, HOVER_LAST_PICTURES);
 }
 
 // `$83:B84B`: its weight given back, and its record to be freed.
 void hover_ended(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(hover_ended);
-  set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), HOVER_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, HOVER_DP_RECORD));
-  ran(k, TS_HOVER_ENDED);
-  c->pc = HOVER_FREE_PC;
+  hover_freed(w, c, k);
 }
 
 // --- what the hoverer drops ---------------------------------------------------
 
 // The next tick's sleep, from `$83:B93B`.
 static void drop_sleep(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, 0x0001);
   ran(k, TS_LDA_IMM);
-  c->pc = DROP_YIELD_PC;
+  stop_a(c, k, DROP_YIELD_PC, 0x0001);
 }
 
 // `$83:B8FC`: its record where it was begun, drawn, id 3, and 45 ticks.
 void drop_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(drop_made);
-  set_page(w, c, DROP_DP_RECORD, c->a);
-  ldy(c, c->a);
-  const uint16_t record = c->y;
-  lda(c, page(w, c, HOVER_DP_SPAWN_X));
-  set_page(w, c, DROP_DP_X, c->a);
-  wram_w16(w, (uint16_t)(record + ACTOR_X), c->a);
+  const uint16_t record = c->a;
+  set_page(w, c, DROP_DP_RECORD, record);
+  const uint16_t x = page(w, c, HOVER_DP_SPAWN_X);
+  set_page(w, c, DROP_DP_X, x);
+  wram_w16(w, (uint16_t)(record + ACTOR_X), x);
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
-  lda(c, page(w, c, HOVER_DP_SPAWN_Y));
-  set_page(w, c, DROP_DP_Y, c->a);
-  wram_w16(w, (uint16_t)(record + ACTOR_Y), c->a);
+  const uint16_t y = page(w, c, HOVER_DP_SPAWN_Y);
+  set_page(w, c, DROP_DP_Y, y);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
   wram_w16(w, (uint16_t)(record + ACTOR_META), DROP_PICTURE);
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), DROP_PICTURE_BANK);
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD), wram_r16(w, W_SCHED_CUR_TASK));
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), DROP_COLLIDE_ID);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) | DROP_FLAGS));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
+                      DROP_FLAGS));
   set_page(w, c, DROP_DP_TICKS_LEFT, DROP_TICKS_MOST);
   set_page(w, c, DROP_DP_STOP, 0);
-  lda(c, 0x0001);
   ran(k, TS_DROP_MADE);
-  c->pc = DROP_YIELD_PC;
+  stop_a(c, k, DROP_YIELD_PC, 0x0001);
 }
 
 // `$83:B972`: freed.
 static void drop_free(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, DROP_DP_RECORD));
   ran(k, TS_LDA_DP);
-  c->pc = DROP_FREE_PC;
+  stop_a(c, k, DROP_FREE_PC, page(w, c, DROP_DP_RECORD));
 }
 
 // `$83:B942`: told to stop, it is freed; otherwise four pixels further down,
 // and is the ground there?
 void drop_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, DROP_DP_STOP));
+  const uint16_t stopped = page(w, c, DROP_DP_STOP);
   ran(k, TS_DROP_WOKE);
-  if (c->a != 0) {
+  if (stopped != 0) {
     PORT_COVER(drop_stopped);
     ran(k, TS_TAKEN);
     drop_free(w, c, k);
     return;
   }
-  lda(c, page(w, c, DROP_DP_Y));
   set_c(c, false);
-  lda(c, adc16(c, c->a, DROP_FALL));
-  set_page(w, c, DROP_DP_Y, c->a);
-  ldx(c, page(w, c, DROP_DP_X));
-  ldy(c, c->a);
+  const uint16_t y = adc16(c, page(w, c, DROP_DP_Y), DROP_FALL);
+  set_page(w, c, DROP_DP_Y, y);
   ran(k, TS_DROP_FALL);
-  c->pc = DROP_GROUND_CALL_PC;
+  stop_xy(c, k, DROP_GROUND_CALL_PC, page(w, c, DROP_DP_X), y);
 }
 
 // `$83:B956`: not the ground yet, it is drawn lower, and with ticks left it
@@ -2234,12 +2282,10 @@ void drop_ground(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     PORT_COVER(drop_landed);
     ran(k, TS_TAKEN);
   } else {
-    ldy(c, page(w, c, DROP_DP_RECORD));
-    lda(c, page(w, c, DROP_DP_Y));
-    wram_w16(w, (uint16_t)(c->y + ACTOR_Y), c->a);
+    wram_w16(w, (uint16_t)(page(w, c, DROP_DP_RECORD) + ACTOR_Y),
+             page(w, c, DROP_DP_Y));
     const uint16_t left = (uint16_t)(page(w, c, DROP_DP_TICKS_LEFT) - 1);
     set_page(w, c, DROP_DP_TICKS_LEFT, left);
-    set_nz16(c, left);
     ran(k, TS_DROP_PUT);
     if (left != 0) {
       ran(k, TS_TAKEN);
@@ -2248,12 +2294,10 @@ void drop_ground(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     }
     PORT_COVER(drop_spent);
   }
-  ldy(c, page(w, c, DROP_DP_RECORD));
-  lda(c, DROP_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), c->a);
-  lda(c, DROP_PICTURES);
+  wram_w16(w, (uint16_t)(page(w, c, DROP_DP_RECORD) + ACTOR_META_BANK),
+           DROP_PICTURE_BANK);
   ran(k, TS_DROP_LAND);
-  c->pc = DROP_PICTURES_CALL_PC;
+  stop_a(c, k, DROP_PICTURES_CALL_PC, DROP_PICTURES);
 }
 
 // `$83:B972`: its pictures over.
@@ -2268,9 +2312,9 @@ void drop_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void prize_blast(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(prize_blast_begun);
-  load_up(w, c, PRIZE_BLAST_LOAD);
+  const uint16_t load = load_up(w, c, PRIZE_BLAST_LOAD);
   ran(k, TS_PRIZE_BLAST_ENTER);
-  c->pc = PRIZE_BLAST_ALLOC_PC;
+  stop_nz(c, k, PRIZE_BLAST_ALLOC_PC, load);
 }
 
 // `$82:DCAE`: the record where it was begun, drawn, with no handler; and
@@ -2292,9 +2336,11 @@ void prize_blast_made(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       PRIZE_BLAST_FLAGS));
-  c->a = 0;
-  ldy(c, 0);
   ran(k, TS_PRIZE_BLAST_MADE);
+  // No handler: `LDA #$0000 : TAY`.
+  c->a = 0;
+  c->y = 0;
+  set_nz16(c, 0);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
 
@@ -2309,10 +2355,9 @@ void prize_blast_made(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, NOTIFY_BOX_DP_Y0, top);
   set_c(c, false);
   wram_w16(w, NOTIFY_BOX_DP_Y1, adc16(c, top, PRIZE_BLAST_BOX_TALL));
-  lda(c, PRIZE_BLAST_ID);
-  wram_w16(w, NOTIFY_BOX_DP_ID, c->a);
+  wram_w16(w, NOTIFY_BOX_DP_ID, PRIZE_BLAST_ID);
   ran(k, TS_PRIZE_BLAST_BOX);
-  c->pc = PRIZE_BLAST_TELL_PC;
+  stop_nz(c, k, PRIZE_BLAST_TELL_PC, PRIZE_BLAST_ID);
 }
 
 // `$82:DD13`: everything in the box told, and its pictures.
@@ -2320,9 +2365,8 @@ void prize_blast_told(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, PRIZE_BLAST_PICTURES);
   ran(k, TS_LDA_IMM);
-  c->pc = PRIZE_BLAST_PICTURES_CALL_PC;
+  stop_a(c, k, PRIZE_BLAST_PICTURES_CALL_PC, PRIZE_BLAST_PICTURES);
 }
 
 // `$82:DD1A`: its weight given back, and its record to be freed.
@@ -2331,30 +2375,30 @@ void prize_blast_shown(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   PORT_COVER(prize_blast_ended);
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), PRIZE_BLAST_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, PRIZE_BLAST_DP_RECORD));
+  wram_w16(w, W_SPAWN_LOAD,
+           sbc16(c, wram_r16(w, W_SPAWN_LOAD), PRIZE_BLAST_LOAD));
   ran(k, TS_PRIZE_BLAST_ENDED);
-  c->pc = PRIZE_BLAST_FREE_PC;
+  stop_a(c, k, PRIZE_BLAST_FREE_PC, page(w, c, PRIZE_BLAST_DP_RECORD));
 }
 
 // --- a frozen ant ------------------------------------------------------------
 
-// `$81:BB4B`.
+// `$81:BB4B`: its frozen look, what touches it kept and replaced, a sleep.
 void ant_freeze_begin(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
-  c->y = page(w, c, FREEZE_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_ATTR), ANT_FROZEN_ATTR);
-  push16(w, c, wram_r16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID)));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), FREEZE_COLLIDE_ID);
+  const uint16_t record = page(w, c, FREEZE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_ATTR), ANT_FROZEN_ATTR);
+  push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_COLLIDE_ID)));
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), FREEZE_COLLIDE_ID);
   ran(k, TS_ANT_FREEZE_BEGIN);
-  lda(c, FREEZE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = ANT_FREEZE_YIELD_PC;
+  stop_a(c, k, ANT_FREEZE_YIELD_PC, FREEZE_TICKS);
 }
 
-// `$81:BB64`.
+// `$81:BB64`: a hit counted off, and another sleep; with none left, its
+// look and what touches it back, and the `RTL` with Y the record and A
+// that id.
 void ant_freeze_pass(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
@@ -2364,18 +2408,20 @@ void ant_freeze_pass(Wram* w, const Rom* rom, PortCpu* c,
   if ((left & 0x8000u) == 0) {
     PORT_COVER(ant_freeze_held);
     ran(k, TS_TAKEN);
-    lda(c, FREEZE_TICKS);
     ran(k, TS_LDA_IMM);
-    c->pc = ANT_FREEZE_YIELD_PC;
+    stop_a(c, k, ANT_FREEZE_YIELD_PC, FREEZE_TICKS);
     return;
   }
   PORT_COVER(ant_freeze_over);
-  c->y = page(w, c, FREEZE_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_ATTR), 0);
-  lda(c, pull16(w, c));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), c->a);
+  const uint16_t record = page(w, c, FREEZE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_ATTR), 0);
+  const uint16_t id = pull16(w, c);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), id);
   ran(k, TS_ANT_FREEZE_END);
-  c->pc = ANT_FREEZE_OVER_PC;
+  c->a = id;
+  c->y = record;
+  set_nz16(c, id);
+  stop_return(c, k, ANT_FREEZE_OVER_PC);
 }
 
 // --- the chainsaw maniac's cut -----------------------------------------------
@@ -2385,29 +2431,27 @@ void cut_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, CUT_RETURN);
   ran(k, TS_JSR);
-  c->pc = CUT_HEARD_PC;
+  stop(c, k, CUT_HEARD_PC);
 }
 
 // `$81:93E2`: `JSR ($945D,X)` by the side, to the draw that begins either
-// way of aiming.
+// way of aiming, which reads only the carry.
 void cut_aim(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  c->a = asl16(c, page(w, c, CHAINSAW_DP_CUT_SIDE));
-  c->x = c->a;
+  const uint16_t at = asl16(c, page(w, c, CHAINSAW_DP_CUT_SIDE));
   push16(w, c, CUT_AIM_RETURN);
   ran(k, TS_CUT_AIM);
-  c->pc = (CUT_AIMS & 0xff0000u) | rom_word(rom, CUT_AIMS + c->x);
+  stop(c, k, (CUT_AIMS & 0xff0000u) | rom_word(rom, CUT_AIMS + at));
 }
 
-// `$81:93D3`.
+// `$81:93D3`: its sound if the level has no samples of its own.
 void cut_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, wram_r16(w, W_APU_SOUNDS));
-  cmp16(c, c->a, 0);
+  const uint16_t samples = wram_r16(w, W_APU_SOUNDS);
+  cmp16(c, samples, 0);
   ran(k, TS_CUT_HEARD);
-  if (c->a == 0) {
+  if (samples == 0) {
     PORT_COVER(cut_heard);
-    lda(c, CUT_SOUND);
     ran(k, TS_LDA_IMM);
-    c->pc = CUT_SOUND_PC;
+    stop_a(c, k, CUT_SOUND_PC, CUT_SOUND);
     return;
   }
   PORT_COVER(cut_unheard);
@@ -2417,7 +2461,8 @@ void cut_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 static bool cut_across(const PortCpu* c) { return c->pc < CUT_DOWN_PC; }
 
-// `$81:9326` or `$81:9362`, with the draw in A.
+// `$81:9326` or `$81:9362`, with the draw in A: a place one to four squares
+// on, tried, after a tick.
 void cut_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const bool across = cut_across(c);
@@ -2430,26 +2475,26 @@ void cut_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   uint16_t at = adc16(c, from, across ? CUT_ACROSS_INTO : CUT_DOWN_INTO);
   at = adc16(c, at, spread);
   set_page(w, c, across ? CHAINSAW_DP_TRY_X : CHAINSAW_DP_TRY_Y, at);
-  c->y = page(w, c, CHAINSAW_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + (across ? ACTOR_X : ACTOR_Y)), at);
+  const uint16_t record = page(w, c, CHAINSAW_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + (across ? ACTOR_X : ACTOR_Y)), at);
   ran(k, TS_CUT_DRAWN);
-  lda(c, 1);
   ran(k, TS_LDA_IMM);
-  c->pc = across ? CUT_ACROSS_SLEEP_PC : CUT_DOWN_SLEEP_PC;
+  stop_a(c, k, across ? CUT_ACROSS_SLEEP_PC : CUT_DOWN_SLEEP_PC, 0x0001);
 }
 
 // `$81:9347` or `$81:9383`: who is at the place tried?
 void cut_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const bool across = cut_across(c);
-  lda(c, page(w, c, CHAINSAW_DP_RECORD));
-  ldx(c, page(w, c, across ? CHAINSAW_DP_TRY_X : CHAINSAW_DP_X));
-  ldy(c, page(w, c, across ? CHAINSAW_DP_Y : CHAINSAW_DP_TRY_Y));
   ran(k, TS_CUT_WOKE);
-  c->pc = across ? CUT_ACROSS_ASK_PC : CUT_DOWN_ASK_PC;
+  stop_axy(c, k, across ? CUT_ACROSS_ASK_PC : CUT_DOWN_ASK_PC,
+           page(w, c, CHAINSAW_DP_RECORD),
+           page(w, c, across ? CHAINSAW_DP_TRY_X : CHAINSAW_DP_X),
+           page(w, c, across ? CHAINSAW_DP_Y : CHAINSAW_DP_TRY_Y));
 }
 
-// `$81:9351` or `$81:938D`, with carry set if somebody is there.
+// `$81:9351` or `$81:938D`, with carry set if somebody is there: then
+// another draw. Otherwise the place is kept, in pixels and in quarters.
 void cut_placed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const bool across = cut_across(c);
   ran(k, TS_BRANCH);  // BCC
@@ -2457,81 +2502,85 @@ void cut_placed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     PORT_COVER(cut_in_the_way);
     ran(k, TS_BRANCH);  // BRA
     ran(k, TS_TAKEN);
-    c->pc = across ? CUT_ACROSS_PC : CUT_DOWN_PC;
+    stop(c, k, across ? CUT_ACROSS_PC : CUT_DOWN_PC);
     return;
   }
   PORT_COVER(cut_placed);
   ran(k, TS_TAKEN);
-  lda(c, page(w, c, across ? CHAINSAW_DP_TRY_X : CHAINSAW_DP_TRY_Y));
-  set_page(w, c, across ? CHAINSAW_DP_X : CHAINSAW_DP_Y, c->a);
-  c->a = asl16(c, asl16(c, c->a));
-  set_page(w, c, across ? CHAINSAW_DP_FINE_X : CHAINSAW_DP_FINE_Y, c->a);
+  const uint16_t tried =
+      page(w, c, across ? CHAINSAW_DP_TRY_X : CHAINSAW_DP_TRY_Y);
+  set_page(w, c, across ? CHAINSAW_DP_X : CHAINSAW_DP_Y, tried);
+  set_page(w, c, across ? CHAINSAW_DP_FINE_X : CHAINSAW_DP_FINE_Y,
+           asl16(c, asl16(c, tried)));
   pull16(w, c);
   ran(k, TS_CUT_KEEP);
 
   // `$81:93E9`: the maniac put there, and the chips asked for beside it.
-  c->x = page(w, c, CHAINSAW_DP_RECORD);
+  const uint16_t record = page(w, c, CHAINSAW_DP_RECORD);
   const uint16_t x = page(w, c, CHAINSAW_DP_X);
   const uint16_t y = page(w, c, CHAINSAW_DP_Y);
-  wram_w16(w, (uint16_t)(c->x + ACTOR_X), x);
-  wram_w16(w, (uint16_t)(c->x + ACTOR_Y), y);
-  c->y = asl16(c, asl16(c, page(w, c, CHAINSAW_DP_CUT_SIDE)));
-  set_page(w, c, CUT_DP_LIST, rom_word(rom, CUT_FIRST_LISTS + c->y));
+  wram_w16(w, (uint16_t)(record + ACTOR_X), x);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
+  const uint16_t at = asl16(c, asl16(c, page(w, c, CHAINSAW_DP_CUT_SIDE)));
+  set_page(w, c, CUT_DP_LIST, rom_word(rom, CUT_FIRST_LISTS + at));
   set_page(w, c, CUT_DP_CHIPS_X, x);
   set_c(c, false);
   set_page(w, c, CUT_DP_CHIPS_Y,
-           adc16(c, y, rom_word(rom, CUT_FIRST_LISTS + c->y + 2)));
-  lda(c, 0);
+           adc16(c, y, rom_word(rom, CUT_FIRST_LISTS + at + 2)));
   set_page(w, c, CUT_DP_CHIPS_Z, 0);
   push16(w, c, CUT_MAKE_RETURN);
   ran(k, TS_CUT_PUT);
   ran(k, TS_JSR);
-  c->pc = CUT_MAKE_PC;
+  stop_nz(c, k, CUT_MAKE_PC, 0);
 }
 
-// The next picture of a list of the chips', through the pointer at `$48`:
-// shown, and a sleep, or at the list's end what follows either list.
+// The next picture of a list of the chips', through the pointer at `$48`
+// and the place in it, which goes on the stack across the sleep: shown, and
+// a sleep, or at the list's end what follows either list. The first list's
+// end is an `RTS`, with Y the maniac's record and A its flags.
 static void cut_list_next(Wram* w, const Rom* rom, PortCpu* c,
-                          ThreadStretchWork* k, bool first) {
-  lda(c, bus_r16(w, rom, (((uint32_t)c->db << 16) +
-                          page(w, c, CUT_DP_LIST) + c->y) & 0xffffffu));
+                          ThreadStretchWork* k, bool first, uint16_t at) {
+  const uint16_t picture = bus_r16(
+      w, rom, (((uint32_t)c->db << 16) + page(w, c, CUT_DP_LIST) + at) &
+                  0xffffffu);
   ran(k, TS_CUT_NEXT);
-  if (c->a != 0) {
-    c->x = page(w, c, CHAINSAW_DP_SAW);
-    wram_w16(w, (uint16_t)(c->x + ACTOR_META), c->a);
-    c->y = (uint16_t)(c->y + 2);
-    push16(w, c, c->y);
-    lda(c, first ? CUT_FIRST_TICKS : CUT_SECOND_TICKS);
+  if (picture != 0) {
+    wram_w16(w, (uint16_t)(page(w, c, CHAINSAW_DP_SAW) + ACTOR_META), picture);
+    push16(w, c, (uint16_t)(at + 2));
     ran(k, TS_CUT_PICTURE);
-    c->pc = first ? CUT_SLEEP_PC : CUT_SECOND_SLEEP_PC;
+    stop_a(c, k, first ? CUT_SLEEP_PC : CUT_SECOND_SLEEP_PC,
+           first ? CUT_FIRST_TICKS : CUT_SECOND_TICKS);
     return;
   }
   ran(k, TS_TAKEN);
   if (first) {
     PORT_COVER(cut_first_list_over);
-    c->y = page(w, c, CHAINSAW_DP_RECORD);
-    lda(c, (uint16_t)(ACTOR_DRAW |
-                      wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS))));
-    wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), c->a);
+    const uint16_t record = page(w, c, CHAINSAW_DP_RECORD);
+    const uint16_t flags = (uint16_t)(ACTOR_DRAW |
+        wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)));
+    wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), flags);
     ran(k, TS_CUT_LISTED);
-    c->pc = CUT_LISTED_PC;
+    c->a = flags;
+    c->y = record;
+    set_nz16(c, flags);
+    stop_return(c, k, CUT_LISTED_PC);
   } else {
     PORT_COVER(cut_second_list_over);
-    c->y = page(w, c, CHAINSAW_DP_SAW);
-    lda(c, (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) &
-                      ~ACTOR_PRIORITY_TOP));
-    wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), c->a);
-    lda(c, page(w, c, CHAINSAW_DP_SAW));
+    const uint16_t saw = page(w, c, CHAINSAW_DP_SAW);
+    wram_w16(w, (uint16_t)(saw + ACTOR_FLAGS),
+             (uint16_t)(wram_r16(w, (uint16_t)(saw + ACTOR_FLAGS)) &
+                        ~ACTOR_PRIORITY_TOP));
     ran(k, TS_CUT_UNMARK);
-    c->pc = CUT_FREE_PC;
+    stop_a(c, k, CUT_FREE_PC, page(w, c, CHAINSAW_DP_SAW));
   }
 }
 
-// `$81:939E`, with the chips' record in A.
+// `$81:939E`, with the chips' record in A: dressed where they were asked
+// for, and kept at `$40`; drawn on top, and turned for the seventh side; the
+// maniac hidden, and the first list.
 void cut_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  push16(w, c, c->a);
-  c->y = c->a;
-  const uint16_t chips = c->y;
+  const uint16_t chips = c->a;
+  push16(w, c, chips);
   wram_w16(w, (uint16_t)(chips + ACTOR_X), page(w, c, CUT_DP_CHIPS_X));
   wram_w16(w, (uint16_t)(chips + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(chips + ACTOR_Y), page(w, c, CUT_DP_CHIPS_Y));
@@ -2543,44 +2592,43 @@ void cut_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(chips + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(chips + ACTOR_FLAGS)) |
                       ACTOR_DRAW));
-  lda(c, pull16(w, c));
+  const uint16_t saw = pull16(w, c);  // the chips, off the stack
   pull16(w, c);
   ran(k, TS_CUT_MADE);
 
-  set_page(w, c, CHAINSAW_DP_SAW, c->a);
-  c->y = c->a;
-  uint16_t flags = (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) |
+  set_page(w, c, CHAINSAW_DP_SAW, saw);
+  uint16_t flags = (uint16_t)(wram_r16(w, (uint16_t)(saw + ACTOR_FLAGS)) |
                               ACTOR_PRIORITY_TOP);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), flags);
-  c->x = page(w, c, CHAINSAW_DP_CUT_SIDE);
-  cmp16(c, c->x, CUT_SIDE_TURNED);
+  wram_w16(w, (uint16_t)(saw + ACTOR_FLAGS), flags);
+  const uint16_t side = page(w, c, CHAINSAW_DP_CUT_SIDE);
+  cmp16(c, side, CUT_SIDE_TURNED);
   ran(k, TS_CUT_MARKED);
-  if (c->x == CUT_SIDE_TURNED) {
+  if (side == CUT_SIDE_TURNED) {
     PORT_COVER(cut_chips_turned);
     flags |= CUT_TURNED;
-    set_nz16(c, flags);
-    wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), flags);
+    wram_w16(w, (uint16_t)(saw + ACTOR_FLAGS), flags);
     ran(k, TS_CUT_SEVEN);
   } else {
     ran(k, TS_TAKEN);
   }
+  // X stays the maniac's record, for the first list's `RTS`.
   c->x = page(w, c, CHAINSAW_DP_RECORD);
   wram_w16(w, (uint16_t)(c->x + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(c->x + ACTOR_FLAGS)) &
                       ~ACTOR_DRAW));
-  ldy(c, 0);
   ran(k, TS_CUT_SHOWN);
-  cut_list_next(w, rom, c, k, true);
+  cut_list_next(w, rom, c, k, true, 0);
 }
 
-// `$81:944E` or `$81:94DA`, where a picture's sleep comes back.
+// `$81:944E` or `$81:94DA`, where a picture's sleep comes back: the place in
+// the list off the stack.
 void cut_list_again(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   const bool first = c->pc == CUT_SHOWN_PC;
-  ldy(c, pull16(w, c));
+  const uint16_t at = pull16(w, c);
   ran(k, TS_CUT_AGAIN);
   ran(k, TS_TAKEN);
-  cut_list_next(w, rom, c, k, first);
+  cut_list_next(w, rom, c, k, first, at);
 }
 
 // `$81:92D9`: back from the first list, the hedge's block for its pair.
@@ -2605,128 +2653,129 @@ void cut_tiled(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   k->page = c->d;
   push16(w, c, CUT_SECOND_RETURN);
   ran(k, TS_CUT_TILED);
-  c->a = page(w, c, CHAINSAW_DP_CUT_SIDE);
-  c->y = asl16(c, c->a);
-  set_page(w, c, CUT_DP_LIST, rom_word(rom, CUT_SECOND_LISTS + c->y));
-  ldy(c, 0);
+  const uint16_t at = asl16(c, page(w, c, CHAINSAW_DP_CUT_SIDE));
+  set_page(w, c, CUT_DP_LIST, rom_word(rom, CUT_SECOND_LISTS + at));
   ran(k, TS_CUT_SECOND);
-  cut_list_next(w, rom, c, k, false);
+  cut_list_next(w, rom, c, k, false, 0);
 }
 
 // `$81:94EE`: the chips gone, and the maniac's own handler named.
 void cut_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, 0xffff);
-  set_page(w, c, CHAINSAW_DP_SAW, c->a);
+  set_page(w, c, CHAINSAW_DP_SAW, 0xffff);
   pull16(w, c);
   ran(k, TS_CUT_FREED);
-  c->a = CUT_HANDLER;
-  ldy(c, CUT_HANDLER_BANK);
   ran(k, TS_CUT_HANDLER);
-  c->pc = CUT_HANDLER_CALL_PC;
+  stop_ay(c, k, CUT_HANDLER_CALL_PC, CUT_HANDLER, CUT_HANDLER_BANK);
 }
 
-// `$81:931D`.
+// `$81:931D`: its count cleared, and to the state it goes back to.
 void cut_done(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, CHAINSAW_DP_COUNT, 0);
   ran(k, TS_CUT_DONE);
-  c->pc = CUT_SETTER_PC;
+  stop(c, k, CUT_SETTER_PC);
 }
 
 // --- a player's death --------------------------------------------------------
 
 // `$80:CE81`: a state with an end due is ended, by `PEA : DEC : PHA : RTS`
-// to the routine at `$72`.
+// to the routine at `$72`. There are six, so all three registers go on,
+// with A the address less one.
 void death_sounded(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t ends_by = page(w, c, DEATH_DP_ENDS_BY);
-  lda(c, ends_by);
   ran(k, TS_DEATH_FLASHING);
   if (ends_by == 0) {
     PORT_COVER(death_no_end_due);
     ran(k, TS_TAKEN);
-    c->pc = DEATH_HANDS_PC;
+    stop_nz(c, k, DEATH_HANDS_PC, ends_by);
     return;
   }
   PORT_COVER(death_state_ended);
   push16(w, c, DEATH_ENDS_RETURN);
-  lda(c, (uint16_t)(ends_by - 1));
-  push16(w, c, c->a);
+  const uint16_t to = (uint16_t)(ends_by - 1);
+  push16(w, c, to);
   pull16(w, c);
   ran(k, TS_DEATH_ENDS);
-  c->pc = (DEATH_SOUNDED_PC & 0xff0000u) | ends_by;
+  c->a = to;
+  set_nz16(c, to);
+  stop_with(c, k, (DEATH_SOUNDED_PC & 0xff0000u) | ends_by, TS_READS_AXY);
 }
 
-// `$80:CE94`.
+// `$80:CE94`: the monster has one picture for thirty ticks; anyone else
+// the pictures of their death, by who they are, and the picture they had
+// kept for after.
 void death_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, DEATH_DP_PICTURES));
-  cmp16(c, c->a, DEATH_MONSTER_PICTURES);
+  const uint16_t pictures = page(w, c, DEATH_DP_PICTURES);
+  cmp16(c, pictures, DEATH_MONSTER_PICTURES);
   ran(k, TS_DEATH_WHICH);
-  c->y = page(w, c, DEATH_DP_RECORD);
-  if (c->a == DEATH_MONSTER_PICTURES) {
+  const uint16_t record = page(w, c, DEATH_DP_RECORD);
+  if (pictures == DEATH_MONSTER_PICTURES) {
     PORT_COVER(death_of_the_monster);
-    wram_w16(w, (uint16_t)(c->y + ACTOR_META), DEATH_MONSTER_PICTURE);
-    lda(c, DEATH_MONSTER_TICKS);
+    wram_w16(w, (uint16_t)(record + ACTOR_META), DEATH_MONSTER_PICTURE);
     ran(k, TS_DEATH_MONSTER);
-    c->pc = DEATH_SLEEP_PC;
+    stop_a(c, k, DEATH_SLEEP_PC, DEATH_MONSTER_TICKS);
     return;
   }
   PORT_COVER(death_shown_a_list);
   ran(k, TS_TAKEN);
-  lda(c, wram_r16(w, (uint16_t)(c->y + ACTOR_META)));
-  set_page(w, c, DEATH_DP_PICTURE_KEPT, c->a);
-  ldx(c, page(w, c, DEATH_DP_WHO));
-  lda(c, rom_word(rom, DEATH_LISTS + c->x));
+  set_page(w, c, DEATH_DP_PICTURE_KEPT,
+           wram_r16(w, (uint16_t)(record + ACTOR_META)));
+  const uint16_t who = page(w, c, DEATH_DP_WHO);
   ran(k, TS_DEATH_LIST);
-  c->pc = DEATH_PLAY_PC;
+  stop_a(c, k, DEATH_PLAY_PC, rom_word(rom, DEATH_LISTS + who));
 }
 
 // `$80:CEC3`: a life gone, unless the cheat says not, and with one left
-// `$80:D95F`.
+// `$80:D95F`. With none left, the player's end, which loads what it uses;
+// otherwise the kept picture back, full health, flashing, and the `RTS`
+// with A the id, X the player and Y the record.
 static void death_count(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  ldx(c, page(w, c, DEATH_DP_PLAYER));
+  const uint16_t player = page(w, c, DEATH_DP_PLAYER);
+  set_nz16(c, player);  // `LDX $0E`
   if (port_cheats.lives) {
     ran(k, TS_DEATH_LIFE_KEPT);
   } else {
     const uint16_t lives =
-        (uint16_t)(wram_r16(w, (uint16_t)(W_PLAYER_LIVES + c->x)) - 1);
-    wram_w16(w, (uint16_t)(W_PLAYER_LIVES + c->x), lives);
+        (uint16_t)(wram_r16(w, (uint16_t)(W_PLAYER_LIVES + player)) - 1);
+    wram_w16(w, (uint16_t)(W_PLAYER_LIVES + player), lives);
     set_nz16(c, lives);
     ran(k, TS_DEATH_LIFE);
   }
   if (flag(c, PORT_P_N)) {
     PORT_COVER(death_none_left);
     ran(k, TS_TAKEN);
-    c->pc = DEATH_NONE_LEFT_PC;
+    stop(c, k, DEATH_NONE_LEFT_PC);
     return;
   }
   PORT_COVER(death_lives_left);
-  c->y = page(w, c, DEATH_DP_RECORD);
-  lda(c, page(w, c, DEATH_DP_PICTURE_KEPT));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
+  wram_w16(w, (uint16_t)(page(w, c, DEATH_DP_RECORD) + ACTOR_META),
+           page(w, c, DEATH_DP_PICTURE_KEPT));
   ran(k, TS_DEATH_SHOW);
 
   push16(w, c, DEATH_AGAIN_RETURN);
   ran(k, TS_JSR);
-  ldx(c, page(w, c, DEATH_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_PLAYER_HEALTH + c->x), DEATH_HEALTH);
+  const uint16_t again = page(w, c, DEATH_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_PLAYER_HEALTH + again), DEATH_HEALTH);
   set_page(w, c, DEATH_DP_STATE, PLAYER_STATE_FLASHING);
   set_page(w, c, DEATH_DP_ENDS_BY, FLASHING_END_PC & 0xffffu);
   set_page(w, c, DEATH_DP_FRAMES_LEFT, DEATH_FLASHING_FRAMES);
-  c->y = page(w, c, DEATH_DP_RECORD);
-  lda(c, DEATH_COLLIDE_ID);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), c->a);
+  const uint16_t record = page(w, c, DEATH_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), DEATH_COLLIDE_ID);
   pull16(w, c);
   ran(k, TS_DEATH_AGAIN);
-  c->pc = DEATH_BACK_PC;
+  c->a = DEATH_COLLIDE_ID;
+  c->x = again;
+  c->y = record;
+  set_nz16(c, DEATH_COLLIDE_ID);
+  stop_return(c, k, DEATH_BACK_PC);
 }
 
 // `$80:CEAA`: the monster's picture after its thirty ticks.
 void death_still(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  ldx(c, page(w, c, DEATH_DP_WHO));
-  lda(c, rom_word(rom, DEATH_PICTURES_AFTER + c->x));
-  set_page(w, c, DEATH_DP_PICTURE_KEPT, c->a);
+  set_page(w, c, DEATH_DP_PICTURE_KEPT,
+           rom_word(rom, DEATH_PICTURES_AFTER + page(w, c, DEATH_DP_WHO)));
   ran(k, TS_DEATH_STILL);
   ran(k, TS_TAKEN);
   death_count(w, c, k);
@@ -2745,7 +2794,7 @@ void bystander_enter(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   push16(w, c, BYSTANDER_SETUP_RETURN);
   ran(k, TS_JSR);
-  c->pc = BYSTANDER_ALLOC_PC;
+  stop(c, k, BYSTANDER_ALLOC_PC);
 }
 
 // `$82:DE87`, with the record in A and in Y. Its picture is read through a
@@ -2772,7 +2821,6 @@ void bystander_dress(Wram* w, const Rom* rom, PortCpu* c,
       adc16(c, (uint16_t)(page(w, c, BYSTANDER_DP_KIND) << 2),
             BYSTANDER_PICTURES);
   set_page(w, c, BYSTANDER_DP_PICTURE, pointer);
-  c->x = 0;
   wram_w16(w, (uint16_t)(record + ACTOR_META),
            bus_r16(w, rom, ((uint32_t)c->db << 16) | pointer));
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), BYSTANDER_PICTURE_BANK);
@@ -2782,10 +2830,9 @@ void bystander_dress(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       BYSTANDER_FLAGS));
-  c->a = BYSTANDER_HANDLER;
-  ldy(c, BYSTANDER_HANDLER_BANK);
   ran(k, TS_BYSTANDER_DRESS);
-  c->pc = BYSTANDER_HANDLER_CALL_PC;
+  stop_ay(c, k, BYSTANDER_HANDLER_CALL_PC, BYSTANDER_HANDLER,
+          BYSTANDER_HANDLER_BANK);
 }
 
 // `$82:DEE8`, and back in the thread for its first sleep.
@@ -2794,13 +2841,13 @@ void bystander_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, BYSTANDER_DP_END, 0);
   pull16(w, c);
   ran(k, TS_BYSTANDER_SET);
-  lda(c, BYSTANDER_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = BYSTANDER_YIELD_PC;
+  stop_a(c, k, BYSTANDER_YIELD_PC, BYSTANDER_YIELD_TICKS);
 }
 
-// `JSL rng_next`, made here: the byte in A, with its carry and overflow.
-static void draw(Wram* w, PortCpu* c, ThreadStretchWork* k) {
+// `JSL rng_next`, made here: the byte, with its carry and overflow. It reads
+// the carry it is called with.
+static uint16_t draw(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   RngResult r;
   rng_next(w, flag(c, PORT_P_C), &r);
   c->a = r.a;
@@ -2808,6 +2855,7 @@ static void draw(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_c(c, r.c);
   set_v(c, r.v);
   ran(k, r.v ? TS_RNG_TWICE : TS_RNG_ONCE);
+  return r.a;
 }
 
 // The record in A, as the spider and the walker each put theirs: where the
@@ -2833,22 +2881,23 @@ static void creeper_record(Wram* w, PortCpu* c, uint8_t x_at, uint8_t y_at,
   wram_w16(w, (uint16_t)(record + ACTOR_ATTR), CREEPER_ATTR);
 }
 
-// `$83:B27B`: with room, its weight and a record asked for.
+// `$83:B27B`: with no room it ends; with room, its weight and a record
+// asked for.
 void spider_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   ran(k, TS_BRANCH);
   if (flag(c, PORT_P_C)) {
     PORT_COVER(spider_no_room);
     ran(k, TS_JMP);
-    c->pc = SPIDER_NO_ROOM_PC;
+    stop_return(c, k, SPIDER_NO_ROOM_PC);
     return;
   }
   PORT_COVER(spider_entered);
   ran(k, TS_TAKEN);
-  load_up(w, c, SPIDER_LOAD);
+  const uint16_t load = load_up(w, c, SPIDER_LOAD);
   push16(w, c, SPIDER_MADE_RETURN);
   ran(k, TS_SPIDER_ENTER);
-  c->pc = SPIDER_ALLOC_PC;
+  stop_nz(c, k, SPIDER_ALLOC_PC, load);
 }
 
 // `$83:B34A`: its record, its handler, the way it first wanders, and the
@@ -2864,9 +2913,10 @@ void spider_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, SPIDER_DP_FATE, 0);
   set_page(w, c, SPIDER_DP_HIT_BY, 0);
   set_page(w, c, 0x7e, 0);
-  c->a = SPIDER_HANDLER;
-  ldy(c, SPIDER_HANDLER_BANK);
   ran(k, TS_SPIDER_MADE);
+  c->a = SPIDER_HANDLER;
+  c->y = SPIDER_HANDLER_BANK;
+  set_nz16(c, SPIDER_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   pull16(w, c);
@@ -2874,19 +2924,15 @@ void spider_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, SPIDER_DRAW_RETURN);
   ran(k, TS_JSR);
   ran(k, TS_SPIDER_DRAW);
-  draw(w, c, k);
-  // One of the eight ways, doubled.
-  lda(c, (uint16_t)((c->a & 0x0007u) + 1));
-  lda(c, asl16(c, c->a));
-  set_page(w, c, SPIDER_DP_DIRECTION, c->a);
-  lda(c, SPIDER_STATE_WANDER);
-  set_page(w, c, SPIDER_DP_STATE, c->a);
+  // One of the eight ways, doubled: the `ASL` leaves C.
+  const uint16_t way = (uint16_t)((draw(w, c, k) & 0x0007u) + 1);
+  set_page(w, c, SPIDER_DP_DIRECTION, asl16(c, way));
+  set_page(w, c, SPIDER_DP_STATE, SPIDER_STATE_WANDER);
   pull16(w, c);
   ran(k, TS_SPIDER_WAY);
   set_page(w, c, SPIDER_DP_HIT_BY, 0);
-  lda(c, SPIDER_YIELD_TICKS);
   ran(k, TS_SPIDER_FIRST);
-  c->pc = SPIDER_YIELD_PC;
+  stop_a(c, k, SPIDER_YIELD_PC, SPIDER_YIELD_TICKS);
 }
 
 // --- the square ----------------------------------------------------------------
@@ -2896,12 +2942,11 @@ void spider_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 // its last pictures, and its record freed. Then its place among the five is
 // free again, and it ends.
 
-// `$82:F643`: its record, and back to keep it.
+// `$82:F643`: its record, and back to keep it; then its sound.
 void square_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(square_made);
   const uint16_t record = c->a;
-  ldy(c, record);
   wram_w16(w, (uint16_t)(record + ACTOR_X), page(w, c, SQUARE_DP_MIDDLE_X));
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), page(w, c, SQUARE_DP_MIDDLE_Y));
@@ -2912,20 +2957,18 @@ void square_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       ACTOR_DRAW));
-  lda(c, record);  // `PLA`
-  pull16(w, c);
+  pull16(w, c);  // the `PLA` of the record is the one it pushed: its `RTS`
   ran(k, TS_SQUARE_MADE);
-  set_page(w, c, SQUARE_DP_RECORD, c->a);
-  lda(c, SQUARE_SOUND);
+  set_page(w, c, SQUARE_DP_RECORD, record);
   ran(k, TS_SQUARE_KEPT);
-  c->pc = SQUARE_SOUND_CALL_PC;
+  stop_a(c, k, SQUARE_SOUND_CALL_PC, SQUARE_SOUND);
 }
 
-// `LSR` six times: a pixel to a tile of the block map.
+// `LSR` six times: a pixel to a tile of the block map, and the carry the
+// last shift left.
 static uint16_t to_tile(PortCpu* c, uint16_t pixel) {
   set_c(c, (pixel & 0x0020u) != 0);
-  lda(c, (uint16_t)(pixel >> 6));
-  return c->a;
+  return (uint16_t)(pixel >> 6);
 }
 
 // `$82:F60D`: `JSR $F678`, which asks where the cell under it is, with the
@@ -2935,59 +2978,51 @@ void square_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, SQUARE_CELL_RETURN);
   ran(k, TS_JSR);
   push16(w, c, c->d);
-  wram_w16(w, W_SQUARE_COLUMN, to_tile(c, page(w, c, SQUARE_DP_MIDDLE_X)));
-  wram_w16(w, W_SQUARE_ROW, to_tile(c, page(w, c, SQUARE_DP_MIDDLE_Y)));
-  lda(c, 0);
-  c->d = c->a;
-  ldx(c, wram_r16(w, W_SQUARE_COLUMN));
-  ldy(c, wram_r16(w, W_SQUARE_ROW));
+  const uint16_t column = to_tile(c, page(w, c, SQUARE_DP_MIDDLE_X));
+  wram_w16(w, W_SQUARE_COLUMN, column);
+  const uint16_t row = to_tile(c, page(w, c, SQUARE_DP_MIDDLE_Y));
+  wram_w16(w, W_SQUARE_ROW, row);
+  c->d = 0;
   ran(k, TS_SQUARE_CELL_AT);
   k->dp_on_page_zero += 2;  // `LDX $38 : LDY $3A`, after the `TCD`
-  c->pc = SQUARE_CELL_CALL_PC;
+  stop_xy(c, k, SQUARE_CELL_CALL_PC, wram_r16(w, W_SQUARE_COLUMN),
+          wram_r16(w, W_SQUARE_ROW));
 }
 
 // `$82:F69B`: the tile there, less one.
 void square_cell(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  ldy(c, 0);
   const uint32_t cell = (uint32_t)(wram_r16(w, W_SQUARE_CELL + 2) & 0xffu) << 16 |
                         wram_r16(w, W_SQUARE_CELL);
-  lda(c, (uint16_t)(bus_r16(w, rom, cell) - 1));
-  ldx(c, wram_r16(w, W_SQUARE_COLUMN));
-  ldy(c, wram_r16(w, W_SQUARE_ROW));
   ran(k, TS_SQUARE_TILE);
-  c->pc = SQUARE_TILE_CALL_PC;
+  stop_axy(c, k, SQUARE_TILE_CALL_PC, (uint16_t)(bus_r16(w, rom, cell) - 1),
+           wram_r16(w, W_SQUARE_COLUMN), wram_r16(w, W_SQUARE_ROW));
 }
 
 // `$82:F6A9`: back on its own page, and `JSR $F5CB`: everything in a box
-// round it is told `$6F`.
+// round it is told `$6F`. The last sum leaves C and V.
 void square_tiled(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   c->d = pull16(w, c);
   k->page_pulled = true;  // the box's `LDY $08` is on the square's page
   k->page = c->d;
-  set_nz16(c, c->d);
   pull16(w, c);
   ran(k, TS_SQUARE_BACK);
   push16(w, c, 0xf612u);
   ran(k, TS_JSR);
   const uint16_t record = page(w, c, SQUARE_DP_RECORD);
-  ldy(c, record);
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)), 0x0020));
-  wram_w16(w, W_SQUARE_COLUMN, c->a);
+  const uint16_t left = sbc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)), 0x0020);
+  wram_w16(w, W_SQUARE_COLUMN, left);
   set_c(c, false);
-  lda(c, adc16(c, c->a, 0x0040));
-  wram_w16(w, W_SQUARE_ROW, c->a);
+  wram_w16(w, W_SQUARE_ROW, adc16(c, left, 0x0040));
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)), 0x0038));
-  wram_w16(w, W_SQUARE_BOX_TOP, c->a);
+  const uint16_t top = sbc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)), 0x0038);
+  wram_w16(w, W_SQUARE_BOX_TOP, top);
   set_c(c, false);
-  lda(c, adc16(c, c->a, 0x0040));
-  wram_w16(w, W_SQUARE_BOX_BOTTOM, c->a);
-  lda(c, SQUARE_BOX_ID);
-  wram_w16(w, W_SQUARE_BOX_ID, c->a);
+  wram_w16(w, W_SQUARE_BOX_BOTTOM, adc16(c, top, 0x0040));
+  wram_w16(w, W_SQUARE_BOX_ID, SQUARE_BOX_ID);
   ran(k, TS_SQUARE_BOX);
-  c->pc = SQUARE_BOX_CALL_PC;
+  stop_nz(c, k, SQUARE_BOX_CALL_PC, SQUARE_BOX_ID);
 }
 
 // `$82:F613`: its last pictures.
@@ -2995,17 +3030,15 @@ void square_told(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   PORT_COVER(square_told);
-  lda(c, SQUARE_LAST_PICTURES);
   ran(k, TS_LDA_IMM);
-  c->pc = SQUARE_PICTURES_CALL_PC;
+  stop_a(c, k, SQUARE_PICTURES_CALL_PC, SQUARE_LAST_PICTURES);
 }
 
 // `$82:F61A`: its record freed.
 void square_hidden(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, SQUARE_DP_RECORD));
   ran(k, TS_LDA_DP);
-  c->pc = SQUARE_FREE_CALL_PC;
+  stop_a(c, k, SQUARE_FREE_CALL_PC, page(w, c, SQUARE_DP_RECORD));
 }
 
 // `$82:F620`: done, and back to the pass, which gives its place among the
@@ -3022,63 +3055,70 @@ void square_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:F704`: its place among the five given back (`$82:F561`), and its
 // `RTL`. Shared by the pass that finds it told to end and by the end above.
+// The `RTL` leaves A `$FFFF` and X the place.
 static void square_ends(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_SQUARE_SLOT_GIVEN);
-  lda(c, page(w, c, SQUARE_DP_SLOT_KEPT));
-  ldx(c, c->a);
-  wram_w16(w, (uint32_t)(W_WALK_SQUARES + c->x), 0xffffu);
-  lda(c, 0xffffu);
+  const uint16_t slot = page(w, c, SQUARE_DP_SLOT_KEPT);
+  wram_w16(w, (uint32_t)(W_WALK_SQUARES + slot), 0xffffu);
+  ran(k, TS_SQUARE_SLOT_FREE);
+  c->a = 0xffff;
+  c->x = slot;
   // `PLB`, last: the bank is the thread's own.
   set_nz16(c, (uint16_t)(c->db << 8));
-  ran(k, TS_SQUARE_SLOT_FREE);
-  c->pc = SQUARE_END_PC;
+  stop_return(c, k, SQUARE_END_PC);
 }
 
 // --- the exit door ---------------------------------------------------------
 
 // `$82:F79E`: a tick's sleep, and the search again.
 static void exit_door_sleep(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, 0x0001);
   ran(k, TS_LDA_IMM);
-  c->pc = EXIT_DOOR_SLEEP_PC;
+  stop_a(c, k, EXIT_DOOR_SLEEP_PC, 0x0001);
 }
 
-// `$82:F7DD`: the place one way from the player, and is it solid?
+// The ground at a place, `$80:AE14`, reads X and Y; the `LDX` is last.
+static void exit_door_ask(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                          uint16_t x, uint16_t y) {
+  c->x = x;
+  c->y = y;
+  set_nz16(c, x);
+  stop_with(c, k, pc, TS_READS_X | TS_READS_Y);
+}
+
+// `$82:F7DD`: the place one way from the player, and is it solid? The sums
+// leave C and V.
 static void exit_door_try(Wram* w, const Rom* rom, PortCpu* c,
-                     ThreadStretchWork* k) {
+                          ThreadStretchWork* k) {
   const uint16_t record = page(w, c, EXIT_DOOR_DP_PLAYER_RECORD);
-  ldy(c, record);
-  ldx(c, page(w, c, EXIT_DOOR_DP_WAY));
+  const uint16_t way = page(w, c, EXIT_DOOR_DP_WAY);
   set_c(c, false);
-  lda(c, adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)),
-               rom_word(rom, EXIT_DOOR_WAYS + c->x)));
-  set_page(w, c, EXIT_DOOR_DP_X, c->a);
+  const uint16_t x = adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)),
+                           rom_word(rom, EXIT_DOOR_WAYS + way));
+  set_page(w, c, EXIT_DOOR_DP_X, x);
   set_c(c, false);
-  lda(c, adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)),
-               rom_word(rom, EXIT_DOOR_WAYS + 2 + c->x)));
-  set_page(w, c, EXIT_DOOR_DP_Y, c->a);
-  ldy(c, c->a);
-  ldx(c, page(w, c, EXIT_DOOR_DP_X));
+  const uint16_t y = adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)),
+                           rom_word(rom, EXIT_DOOR_WAYS + 2 + way));
+  set_page(w, c, EXIT_DOOR_DP_Y, y);
   ran(k, TS_EXIT_DOOR_TRY);
-  c->pc = EXIT_DOOR_TRY_CALL_PC;
+  exit_door_ask(c, k, EXIT_DOOR_TRY_CALL_PC, page(w, c, EXIT_DOOR_DP_X), y);
 }
 
-// `$82:F895`: the next way round, and after eight a tick's sleep.
+// `$82:F895`: the next way round, and after eight a tick's sleep. The
+// compare's carry is left.
 static void exit_door_next_way(Wram* w, const Rom* rom, PortCpu* c,
-                          ThreadStretchWork* k) {
-  lda(c, (uint16_t)(page(w, c, EXIT_DOOR_DP_WAY) + 4));  // `INC A` four times
-  cmp16(c, c->a, EXIT_DOOR_WAYS_END);
+                               ThreadStretchWork* k) {
+  uint16_t way = (uint16_t)(page(w, c, EXIT_DOOR_DP_WAY) + 4);  // `INC A` x4
+  cmp16(c, way, EXIT_DOOR_WAYS_END);
   ran(k, TS_EXIT_DOOR_NEXT);
-  if (c->a != EXIT_DOOR_WAYS_END) {
+  if (way != EXIT_DOOR_WAYS_END) {
     ran(k, TS_TAKEN);
   } else {
-    lda(c, EXIT_DOOR_FIRST_WAY);
+    way = EXIT_DOOR_FIRST_WAY;
     ran(k, TS_LDA_IMM);
   }
-  set_page(w, c, EXIT_DOOR_DP_WAY, c->a);
+  set_page(w, c, EXIT_DOOR_DP_WAY, way);
   const uint16_t tries = (uint16_t)(page(w, c, EXIT_DOOR_DP_TRIES) - 1);
   set_page(w, c, EXIT_DOOR_DP_TRIES, tries);
-  set_nz16(c, tries);
   ran(k, TS_EXIT_DOOR_COUNT);
   ran(k, TS_JMP);
   if (tries & 0x8000u) {
@@ -3094,30 +3134,23 @@ static void exit_door_next_way(Wram* w, const Rom* rom, PortCpu* c,
 // The `BCS` each answer about a way begins with: true when the way is no
 // good, and the next has been tried.
 static bool exit_door_way_refused(Wram* w, const Rom* rom, PortCpu* c,
-                             ThreadStretchWork* k, bool by_bra) {
+                                  ThreadStretchWork* k, bool by_bra) {
   if (!branches(c, PORT_P_C, k)) return false;
   if (by_bra) ran(k, TS_EXIT_DOOR_BRA);  // `BRA $F895`
   exit_door_next_way(w, rom, c, k);
   return true;
 }
 
-// `LDX $00 : LDY $02`, for the next question about the same place.
-static void exit_door_place(Wram* w, PortCpu* c) {
-  ldx(c, page(w, c, EXIT_DOOR_DP_X));
-  ldy(c, page(w, c, EXIT_DOOR_DP_Y));
-}
-
-// The ground some way above or below the place.
+// The ground some way above or below the place; the difference or sum
+// leaves C and V.
 static void exit_door_ground(Wram* w, PortCpu* c, ThreadStretchWork* k,
-                        int16_t down, uint32_t call) {
+                             int16_t down, uint32_t call) {
   const uint16_t y = page(w, c, EXIT_DOOR_DP_Y);
-  set_c(c, down > 0 ? false : true);
-  lda(c, down > 0 ? adc16(c, y, (uint16_t)down)
-                  : sbc16(c, y, (uint16_t)-down));
-  ldy(c, c->a);
-  ldx(c, page(w, c, EXIT_DOOR_DP_X));
+  set_c(c, down < 0);
+  const uint16_t to = down > 0 ? adc16(c, y, (uint16_t)down)
+                               : sbc16(c, y, (uint16_t)-down);
   ran(k, TS_EXIT_DOOR_ABOVE);
-  c->pc = call;
+  exit_door_ask(c, k, call, page(w, c, EXIT_DOOR_DP_X), to);
 }
 
 // `$82:F70B`: the search, a tick from now.
@@ -3133,56 +3166,57 @@ void exit_door_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) 
 void exit_door_look(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t record = page(w, c, EXIT_DOOR_DP_PLAYER_RECORD);
-  ldy(c, record);
-  lda(c, wram_r16(w, (uint16_t)(record + ACTOR_X)));
-  set_page(w, c, EXIT_DOOR_DP_X, c->a);
-  ldx(c, c->a);
-  lda(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)));
-  set_page(w, c, EXIT_DOOR_DP_Y, c->a);
-  ldy(c, c->a);
+  const uint16_t x = wram_r16(w, (uint16_t)(record + ACTOR_X));
+  set_page(w, c, EXIT_DOOR_DP_X, x);
+  const uint16_t y = wram_r16(w, (uint16_t)(record + ACTOR_Y));
+  set_page(w, c, EXIT_DOOR_DP_Y, y);
   ran(k, TS_EXIT_DOOR_LOOK);
-  c->pc = EXIT_DOOR_LOOK_CALL_PC;
+  stop_xy(c, k, EXIT_DOOR_LOOK_CALL_PC, x, y);
 }
 
-// `$82:F7B7`: a player on solid ground, and the first way to try.
+// `$82:F7B7`: a player on solid ground, and the first way to try: the way
+// they are going. With nobody in the game the search fails, `SEC : RTS`,
+// and the thread ends; with the player already out, the other one is
+// searched round.
 void exit_door_looked(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (branches(c, PORT_P_C, k)) {
     PORT_COVER(exit_door_player_unsteady);
     exit_door_sleep(c, k);
     return;
   }
-  ldx(c, page(w, c, EXIT_DOOR_DP_PLAYER));
-  lda(c, wram_r16(w, (uint16_t)(W_FRONTEND_PLAYERS + c->x)));
+  uint16_t player = page(w, c, EXIT_DOOR_DP_PLAYER);
+  const uint16_t in_game = wram_r16(w, (uint16_t)(W_FRONTEND_PLAYERS + player));
   ran(k, TS_EXIT_DOOR_ALIVE);
-  if (c->a == 0) {
-    // `SEC : RTS`, and the `BCS` after the search to the thread's end.
+  if (in_game == 0) {
+    // `SEC : RTS`, and the `BCS` after the search to the thread's `RTL`.
     PORT_COVER(exit_door_nobody);
     set_c(c, true);
     pull16(w, c);
     ran(k, TS_EXIT_DOOR_NOBODY);
     ran(k, TS_BRANCH);
     ran(k, TS_TAKEN);
-    c->pc = EXIT_DOOR_END_PC;
+    c->a = in_game;
+    c->x = player;
+    set_nz16(c, in_game);
+    stop_return(c, k, EXIT_DOOR_END_PC);
     return;
   }
   ran(k, TS_TAKEN);
-  lda(c, wram_r16(w, (uint16_t)(W_PLAYERS_OUT + c->x)));
+  const uint16_t out = wram_r16(w, (uint16_t)(W_PLAYERS_OUT + player));
   ran(k, TS_EXIT_DOOR_OUT);
-  if (c->a != 0) {
+  if (out != 0) {
     PORT_COVER(exit_door_other_player);
-    lda(c, rom_word(rom, EXIT_DOOR_OTHER_PLAYER + c->x));
-    set_page(w, c, EXIT_DOOR_DP_PLAYER, c->a);
-    ldx(c, c->a);
-    lda(c, wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD + c->x)));
-    set_page(w, c, EXIT_DOOR_DP_PLAYER_RECORD, c->a);
+    player = rom_word(rom, EXIT_DOOR_OTHER_PLAYER + player);
+    set_page(w, c, EXIT_DOOR_DP_PLAYER, player);
+    set_page(w, c, EXIT_DOOR_DP_PLAYER_RECORD,
+             wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD + player)));
     ran(k, TS_EXIT_DOOR_OTHER);
   } else {
     ran(k, TS_TAKEN);
   }
-  lda(c, asl16(c, wram_r16(w, (uint16_t)(W_JOY_DIR + c->x))));
-  set_page(w, c, EXIT_DOOR_DP_WAY, c->a);
-  lda(c, EXIT_DOOR_TRIES);
-  set_page(w, c, EXIT_DOOR_DP_TRIES, c->a);
+  set_page(w, c, EXIT_DOOR_DP_WAY,
+           asl16(c, wram_r16(w, (uint16_t)(W_JOY_DIR + player))));
+  set_page(w, c, EXIT_DOOR_DP_TRIES, EXIT_DOOR_TRIES);
   ran(k, TS_EXIT_DOOR_WAYS);
   exit_door_try(w, rom, c, k);
 }
@@ -3204,74 +3238,68 @@ void exit_door_higher(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k)
   exit_door_ground(w, c, k, 0x10, EXIT_DOOR_BELOW_CALL_PC);
 }
 
-// `$82:F827`: 16 below, and then the map's edge.
+// `$82:F827`: 16 below, and then the map's edge, which reads X and Y.
 void exit_door_below(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (exit_door_way_refused(w, rom, c, k, false)) return;
-  exit_door_place(w, c);
   ran(k, TS_EXIT_DOOR_XY);
-  c->pc = EXIT_DOOR_EDGE_CALL_PC;
+  stop_xy(c, k, EXIT_DOOR_EDGE_CALL_PC, page(w, c, EXIT_DOOR_DP_X),
+          page(w, c, EXIT_DOOR_DP_Y));
 }
 
-// `$82:F831`: anyone at the place.
+// `$82:F831`: anyone at the place, with nought in A.
 void exit_door_edge(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (exit_door_way_refused(w, rom, c, k, false)) return;
-  lda(c, 0);
-  exit_door_place(w, c);
   ran(k, TS_EXIT_DOOR_ZERO_XY);
-  c->pc = EXIT_DOOR_SOMEONE_CALL_PC;
+  stop_axy(c, k, EXIT_DOOR_SOMEONE_CALL_PC, 0, page(w, c, EXIT_DOOR_DP_X),
+           page(w, c, EXIT_DOOR_DP_Y));
 }
 
 // `$82:F83E`: how far the other player would be.
 void exit_door_someone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (exit_door_way_refused(w, rom, c, k, false)) return;
-  exit_door_place(w, c);
   ran(k, TS_EXIT_DOOR_XY);
-  c->pc = EXIT_DOOR_TETHER_CALL_PC;
+  stop_xy(c, k, EXIT_DOOR_TETHER_CALL_PC, page(w, c, EXIT_DOOR_DP_X),
+          page(w, c, EXIT_DOOR_DP_Y));
 }
 
-// `LSR` three times: a pixel to a tile.
+// `LSR` three times: a pixel to a tile, and the carry the last shift left.
 static uint16_t exit_door_to_tile(PortCpu* c, uint16_t pixel) {
   set_c(c, (pixel & 0x0004u) != 0);
-  const uint16_t tile = (uint16_t)(pixel >> 3);
-  set_nz16(c, tile);
-  return tile;
+  return (uint16_t)(pixel >> 3);
 }
 
 // `$82:F848`: the tile at the place.
 void exit_door_tether(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (exit_door_way_refused(w, rom, c, k, false)) return;
   ran(k, TS_EXIT_DOOR_BRA);
-  ldx(c, exit_door_to_tile(c, page(w, c, EXIT_DOOR_DP_X)));
-  set_page(w, c, EXIT_DOOR_DP_COLUMN, c->x);
-  ldy(c, exit_door_to_tile(c, page(w, c, EXIT_DOOR_DP_Y)));
-  set_page(w, c, EXIT_DOOR_DP_ROW, c->y);
-  lda(c, c->y);  // `LDA $02` went before the shifts; A is the row's
+  const uint16_t column = exit_door_to_tile(c, page(w, c, EXIT_DOOR_DP_X));
+  set_page(w, c, EXIT_DOOR_DP_COLUMN, column);
+  const uint16_t row = exit_door_to_tile(c, page(w, c, EXIT_DOOR_DP_Y));
+  set_page(w, c, EXIT_DOOR_DP_ROW, row);
   ran(k, TS_EXIT_DOOR_TILES);
-  c->pc = EXIT_DOOR_TILE_CALL_PC;
+  stop_xy(c, k, EXIT_DOOR_TILE_CALL_PC, column, row);
 }
 
-// `AND #$01FF : CMP $00DC`: is the tile one drawn over sprites? Carry set
-// if so.
+// `AND #$01FF : CMP $00DC`, the tile in A: is it one drawn over sprites?
+// Carry set if so.
 static void exit_door_tile_test(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, (uint16_t)(c->a & 0x01ffu));
-  cmp16(c, c->a, wram_r16(w, W_TILE_PRIORITY_BELOW));
+  cmp16(c, (uint16_t)(c->a & 0x01ffu), wram_r16(w, W_TILE_PRIORITY_BELOW));
   ran(k, TS_EXIT_DOOR_TILE_TEST);
 }
 
 // `$82:F862` and `$82:F875`: and the tile three up, and six up.
 static void exit_door_tile_above(Wram* w, const Rom* rom, PortCpu* c,
-                            ThreadStretchWork* k, uint16_t up, int block,
-                            uint32_t call) {
+                                 ThreadStretchWork* k, uint16_t up, int block,
+                                 uint32_t call) {
   exit_door_tile_test(w, c, k);
   if (!flag(c, PORT_P_C)) {
     ran(k, TS_TAKEN);
     exit_door_next_way(w, rom, c, k);
     return;
   }
-  ldx(c, page(w, c, EXIT_DOOR_DP_COLUMN));
-  ldy(c, (uint16_t)(page(w, c, EXIT_DOOR_DP_ROW) - up));  // `DEY`, that many
   ran(k, block);
-  c->pc = call;
+  stop_xy(c, k, call, page(w, c, EXIT_DOOR_DP_COLUMN),
+          (uint16_t)(page(w, c, EXIT_DOOR_DP_ROW) - up));  // `DEY`, that many
 }
 
 void exit_door_tile(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -3296,15 +3324,14 @@ void exit_door_tile_top(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* 
     return;
   }
   PORT_COVER(exit_door_found);
-  set_c(c, false);
-  pull16(w, c);
+  pull16(w, c);  // `CLC : RTS`, and the search's `BCS` not taken
   ran(k, TS_EXIT_DOOR_FOUND);
-  ran(k, TS_BRANCH);  // the search's `BCS`
-  load_up(w, c, EXIT_DOOR_LOAD);
+  ran(k, TS_BRANCH);
+  const uint16_t load = load_up(w, c, EXIT_DOOR_LOAD);
   ran(k, TS_EXIT_DOOR_LOAD);
   push16(w, c, EXIT_DOOR_MAKE_RETURN);
   ran(k, TS_JSR);
-  c->pc = EXIT_DOOR_ALLOC_PC;
+  stop_nz(c, k, EXIT_DOOR_ALLOC_PC, load);
 }
 
 // `$82:F8DD`: its record, at the place, with its picture and nothing to
@@ -3325,103 +3352,97 @@ void exit_door_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       ACTOR_DRAW));
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_EXIT_DOOR_MADE);
-  c->pc = EXIT_DOOR_UNHANDLED_CALL_PC;
+  stop_ay(c, k, EXIT_DOOR_UNHANDLED_CALL_PC, 0, 0);
+}
+
+static void exit_door_waits_on(PortCpu* c, ThreadStretchWork* k) {
+  ran(k, TS_LDA_IMM);
+  stop_a(c, k, EXIT_DOOR_WAIT_CALL_PC, 0x0002);
 }
 
 // `$82:F929`: it can be touched, and the first two ticks' sleep.
 void exit_door_handled(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, EXIT_DOOR_DP_RECORD));
-  lda(c, EXIT_DOOR_ID);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), c->a);
+  wram_w16(w, (uint16_t)(page(w, c, EXIT_DOOR_DP_RECORD) + ACTOR_COLLIDE_ID),
+           EXIT_DOOR_ID);
   set_page(w, c, EXIT_DOOR_DP_COUNT, 0);
   pull16(w, c);
   ran(k, TS_EXIT_DOOR_TOUCHABLE);
-  lda(c, 0x0002);
-  ran(k, TS_LDA_IMM);
-  c->pc = EXIT_DOOR_WAIT_CALL_PC;
+  exit_door_waits_on(c, k);
 }
 
 // `$82:F758`: no handler, on the way out.
 static void exit_door_goes(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_EXIT_DOOR_UNHANDLED);
-  c->pc = EXIT_DOOR_GONE_CALL_PC;
-}
-
-static void exit_door_waits_on(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, 0x0002);
-  ran(k, TS_LDA_IMM);
-  c->pc = EXIT_DOOR_WAIT_CALL_PC;
+  stop_ay(c, k, EXIT_DOOR_GONE_CALL_PC, 0, 0);
 }
 
 static void exit_door_pauses(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, 0x000a);
   ran(k, TS_LDA_IMM);
-  c->pc = EXIT_DOOR_PAUSE_CALL_PC;
+  stop_a(c, k, EXIT_DOOR_PAUSE_CALL_PC, 0x000a);
 }
 
-// `$82:F724`: every other tick.
+// `$82:F724`: every other tick. Touched, ten ticks; with nobody in the
+// game it goes; with somebody saved it waits on; and with nobody saved it
+// can no longer be touched, and ten ticks.
 void exit_door_wait(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, EXIT_DOOR_DP_COUNT));
+  const uint16_t count = page(w, c, EXIT_DOOR_DP_COUNT);
   ran(k, TS_EXIT_DOOR_TOUCHED);
-  if (c->a & 0x8000u) {
+  if (count & 0x8000u) {
     PORT_COVER(exit_door_touched);
     ran(k, TS_TAKEN);
     exit_door_pauses(c, k);
     return;
   }
-  lda(c, (uint16_t)(wram_r16(w, W_FRONTEND_PLAYERS) |
-                    wram_r16(w, W_FRONTEND_PLAYERS + 2)));
+  const uint16_t players = wram_r16(w, W_FRONTEND_PLAYERS) |
+                           wram_r16(w, W_FRONTEND_PLAYERS + 2);
   ran(k, TS_EXIT_DOOR_PLAYERS);
-  if (c->a == 0) {
+  if (players == 0) {
     PORT_COVER(exit_door_no_players);
     ran(k, TS_TAKEN);
     exit_door_goes(c, k);
     return;
   }
-  lda(c, (uint16_t)(wram_r16(w, W_RESCUED) | wram_r16(w, W_RESCUED + 2)));
+  const uint16_t rescued = wram_r16(w, W_RESCUED) | wram_r16(w, W_RESCUED + 2);
   ran(k, TS_EXIT_DOOR_PLAYERS);
-  if (c->a != 0) {
+  if (rescued != 0) {
     PORT_COVER(exit_door_waiting);
     ran(k, TS_TAKEN);
     exit_door_waits_on(c, k);
     return;
   }
   PORT_COVER(exit_door_untouchable);
-  ldx(c, page(w, c, EXIT_DOOR_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->x + ACTOR_COLLIDE_ID), 0);
+  wram_w16(w, (uint16_t)(page(w, c, EXIT_DOOR_DP_RECORD) + ACTOR_COLLIDE_ID),
+           0);
   ran(k, TS_EXIT_DOOR_UNTOUCHABLE);
   exit_door_pauses(c, k);
 }
 
 // `$82:F744`: after the ten ticks. The player who touched it, by
-// `$80:9D6A`'s side; out, and the door goes.
+// `$80:9D6A`'s side; out, and the door goes. The difference leaves V and
+// the compare C.
 void exit_door_paused(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, EXIT_DOOR_DP_COUNT, 0);
-  lda(c, (uint16_t)(page(w, c, EXIT_DOOR_DP_TOUCHED) & 0xfffeu));
   set_c(c, true);
-  lda(c, sbc16(c, c->a, 0x0004));
+  const uint16_t side = sbc16(
+      c, (uint16_t)(page(w, c, EXIT_DOOR_DP_TOUCHED) & 0xfffeu), 0x0004);
   ran(k, TS_EXIT_DOOR_SIDE);
-  ldx(c, 0);
-  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
+  uint16_t player = 0;
+  cmp16(c, side, wram_r16(w, W_SCORE_SLOT_SIDE));
   ran(k, TS_KILLER_SIDE);
-  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
+  if (side == wram_r16(w, W_SCORE_SLOT_SIDE)) {
     ran(k, TS_TAKEN);
   } else {
-    ldx(c, 2);
+    player = 2;
     ran(k, TS_KILLER_OTHER);
   }
   ran(k, TS_RTL);
-  lda(c, wram_r16(w, (uint16_t)(W_PLAYERS_OUT + c->x)));
+  const uint16_t out = wram_r16(w, (uint16_t)(W_PLAYERS_OUT + player));
   ran(k, TS_EXIT_DOOR_LEFT);
-  if (c->a == 0) {
+  if (out == 0) {
     PORT_COVER(exit_door_toucher_in);
     ran(k, TS_TAKEN);
     exit_door_waits_on(c, k);
@@ -3435,73 +3456,76 @@ void exit_door_paused(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k)
 
 // `$80:CE2A`: back to the loop if somebody saved one or the state is one of
 // the two that keep going; otherwise the state's end, if one is due, which
-// comes back to `$CE48` as `$80:CE8B` is reached in a death.
+// comes back to `$CE48` as `$80:CE8B` is reached in a death. The way back is
+// an `RTS`, and the state's end one of six, so both keep all three.
 void lost_check(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(wram_r16(w, W_PLAYERS_RESCUED) |
-                    wram_r16(w, (uint16_t)(W_PLAYERS_RESCUED + 2))));
+  const uint16_t rescued = wram_r16(w, W_PLAYERS_RESCUED) |
+                           wram_r16(w, (uint16_t)(W_PLAYERS_RESCUED + 2));
   ran(k, TS_LOST_SAVED);
-  if (c->a != 0) {
+  if (rescued != 0) {
     PORT_COVER(lost_someone_saved);
     ran(k, TS_TAKEN);
-    c->pc = LOST_BACK_PC;
+    c->a = rescued;
+    set_nz16(c, rescued);
+    stop_return(c, k, LOST_BACK_PC);
     return;
   }
-  lda(c, page(w, c, LOST_DP_STATE));
-  cmp16(c, c->a, LOST_STATE_KEPT_A);
+  const uint16_t state = page(w, c, LOST_DP_STATE);
+  c->a = state;
+  cmp16(c, state, LOST_STATE_KEPT_A);
   ran(k, TS_LOST_STATE_A);
-  if (c->a == LOST_STATE_KEPT_A) {
+  if (state == LOST_STATE_KEPT_A) {
     PORT_COVER(lost_state_kept);
     ran(k, TS_TAKEN);
-    c->pc = LOST_BACK_PC;
+    stop_return(c, k, LOST_BACK_PC);
     return;
   }
-  cmp16(c, c->a, LOST_STATE_KEPT_B);
+  cmp16(c, state, LOST_STATE_KEPT_B);
   ran(k, TS_LOST_STATE_B);
-  if (c->a == LOST_STATE_KEPT_B) {
+  if (state == LOST_STATE_KEPT_B) {
     PORT_COVER(lost_state_kept);
     ran(k, TS_TAKEN);
-    c->pc = LOST_BACK_PC;
+    stop_return(c, k, LOST_BACK_PC);
     return;
   }
   const uint16_t ends_by = page(w, c, DEATH_DP_ENDS_BY);
-  lda(c, ends_by);
   ran(k, TS_LOST_ENDS_DUE);
   if (ends_by == 0) {
     PORT_COVER(lost_no_end_due);
     ran(k, TS_TAKEN);
-    c->pc = LOST_HANDS_PC;
+    stop_nz(c, k, LOST_HANDS_PC, ends_by);
     return;
   }
   PORT_COVER(lost_state_ended);
   push16(w, c, LOST_ENDS_RETURN);
-  lda(c, (uint16_t)(ends_by - 1));
-  push16(w, c, c->a);
+  const uint16_t to = (uint16_t)(ends_by - 1);
+  push16(w, c, to);
   pull16(w, c);
   ran(k, TS_LOST_ENDS);
-  c->pc = (LOST_CHECK_PC & 0xff0000u) | ends_by;
+  c->a = to;
+  set_nz16(c, to);
+  stop_with(c, k, (LOST_CHECK_PC & 0xff0000u) | ends_by, TS_READS_AXY);
 }
 
-// `$80:CE54  LDA $0E`, and the `JSL` that blanks that player's side.
+// `$80:CE54  LDA $0E`, and the `JSL` that blanks that player's side: its
+// `BNE` reads only Z, the first player being nought.
 void lost_panel(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(lost_panel);
-  lda(c, page(w, c, DEATH_DP_PLAYER));
   ran(k, TS_LOST_PANEL);
-  c->pc = LOST_PANEL_CALL_PC;
+  stop_nz(c, k, LOST_PANEL_CALL_PC, page(w, c, DEATH_DP_PLAYER));
 }
 
 // `$80:CE5A`: the player's one picture, and the first sleep of many.
 void lost_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(lost_shown);
-  ldx(c, page(w, c, DEATH_DP_WHO));
-  ldy(c, page(w, c, DEATH_DP_RECORD));
-  lda(c, rom_word(rom, LOST_PICTURES + c->x));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
+  const uint16_t who = page(w, c, DEATH_DP_WHO);
+  wram_w16(w, (uint16_t)(page(w, c, DEATH_DP_RECORD) + ACTOR_META),
+           rom_word(rom, LOST_PICTURES + who));
   ran(k, TS_LOST_SHOWN);
-  lda(c, LOST_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = LOST_SLEEP_PC;
+  stop_a(c, k, LOST_SLEEP_PC, LOST_TICKS);
 }
 
 // `$80:CE6B  BRA $CE64`: and sleep again.
@@ -3510,9 +3534,8 @@ void lost_again(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(lost_again);
   ran(k, TS_LOST_AGAIN);
-  lda(c, LOST_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = LOST_SLEEP_PC;
+  stop_a(c, k, LOST_SLEEP_PC, LOST_TICKS);
 }
 
 // --- a player out ---------------------------------------------------------
@@ -3521,83 +3544,88 @@ void lost_again(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void rest_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(rest_begun);
-  ldx(c, page(w, c, PLAYER_OUT_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + c->x), 0);
-  lda(c, 0x0001);
+  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + page(w, c, PLAYER_OUT_DP_PLAYER)), 0);
   ran(k, TS_SLIMED_REST);
-  c->pc = REST_SLEEP_PC;
+  stop_a(c, k, REST_SLEEP_PC, 0x0001);
 }
 
 // `$80:F360`, for a caller other than the slime: cleared again, to its
-// `RTS`.
+// `RTS`, with X the player.
 void rest_ended(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(rest_ended);
-  ldx(c, page(w, c, PLAYER_OUT_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + c->x), 0);
+  const uint16_t player = page(w, c, PLAYER_OUT_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + player), 0);
   ran(k, TS_REST_DONE);
-  c->pc = REST_RTS_PC;
+  c->x = player;
+  set_nz16(c, player);
+  stop_return(c, k, REST_RTS_PC);
 }
 
-// `$80:CED8`: out of the game, and none of its rescues count.
+// `$80:CED8`: out of the game, and none of its rescues count. Then its side
+// of the panel, whose `BNE` reads only Z.
 void player_out_noted(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
-  ldx(c, page(w, c, PLAYER_OUT_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_FRONTEND_PLAYERS + c->x), 0);
-  wram_w16(w, (uint16_t)(W_RESCUED + c->x), 0);
-  lda(c, page(w, c, PLAYER_OUT_DP_PLAYER));
+  const uint16_t player = page(w, c, PLAYER_OUT_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_FRONTEND_PLAYERS + player), 0);
+  wram_w16(w, (uint16_t)(W_RESCUED + player), 0);
   ran(k, TS_OUT_NOTED);
-  c->pc = PLAYER_OUT_LINK_PC;
+  stop_nz(c, k, PLAYER_OUT_LINK_PC, page(w, c, PLAYER_OUT_DP_PLAYER));
 }
 
 // `LDA #$7FFF`, to the sleep for good.
 static void player_out_sleeps(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, PLAYER_OUT_FOREVER);
   ran(k, TS_LDA_IMM);
-  c->pc = PLAYER_OUT_SLEEP_PC;
+  stop_a(c, k, PLAYER_OUT_SLEEP_PC, PLAYER_OUT_FOREVER);
 }
 
-// `$80:CEE6`: does it end, or stay for good?
+// `$80:CEE6`: does it end, or stay for good? With neighbours left or some
+// saved, and the two players' words not the same, it ends: its weight given
+// back and its record filed as none, `$80:A8A4`, which reads A and X.
+// Otherwise its pictures, or, past the sentinel, the sleep for good.
 void player_out(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, wram_r16(w, W_NEIGHBOURS_LEFT));
+  const uint16_t left = wram_r16(w, W_NEIGHBOURS_LEFT);
   ran(k, TS_OUT_LEFT);
-  bool compare = c->a != 0;
+  bool compare = left != 0;
   if (compare) {
     ran(k, TS_TAKEN);
   } else {
-    lda(c, (uint16_t)(wram_r16(w, W_RESCUED) | wram_r16(w, W_RESCUED + 2)));
+    const uint16_t rescued = wram_r16(w, W_RESCUED) | wram_r16(w, W_RESCUED + 2);
     ran(k, TS_OUT_TWO);
-    if (c->a == 0)
+    if (rescued == 0)
       ran(k, TS_TAKEN);
     else
       compare = true;
   }
   if (compare) {
-    lda(c, wram_r16(w, W_FRONTEND_PLAYERS));
-    cmp16(c, c->a, wram_r16(w, W_FRONTEND_PLAYERS + 2));
+    const uint16_t first = wram_r16(w, W_FRONTEND_PLAYERS);
+    const uint16_t second = wram_r16(w, W_FRONTEND_PLAYERS + 2);
+    cmp16(c, first, second);
     ran(k, TS_OUT_TWO);
-    if (c->a != wram_r16(w, W_FRONTEND_PLAYERS + 2)) {
+    if (first != second) {
       // `$80:CF16`: its weight given back, and its record filed as none.
       PORT_COVER(player_out_unloads);
       ran(k, TS_TAKEN);
       set_c(c, true);
-      lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), PLAYER_OUT_LOAD));
-      wram_w16(w, W_SPAWN_LOAD, c->a);
-      lda(c, 0);
-      ldx(c, page(w, c, PLAYER_OUT_DP_PLAYER));
+      wram_w16(w, W_SPAWN_LOAD,
+               sbc16(c, wram_r16(w, W_SPAWN_LOAD), PLAYER_OUT_LOAD));
+      const uint16_t player = page(w, c, PLAYER_OUT_DP_PLAYER);
       ran(k, TS_OUT_UNLOAD);
-      c->pc = PLAYER_OUT_FILE_CALL_PC;
+      c->a = 0;
+      c->x = player;
+      set_nz16(c, player);
+      stop_with(c, k, PLAYER_OUT_FILE_CALL_PC, TS_READS_A | TS_READS_X);
       return;
     }
   }
-  lda(c, page(w, c, PLAYER_OUT_DP_SENTINEL));
-  cmp16(c, c->a, PLAYER_OUT_SENTINEL);
+  const uint16_t sentinel = page(w, c, PLAYER_OUT_DP_SENTINEL);
+  cmp16(c, sentinel, PLAYER_OUT_SENTINEL);
   ran(k, TS_OUT_SENTINEL);
-  if (c->a != PLAYER_OUT_SENTINEL) {
+  if (sentinel != PLAYER_OUT_SENTINEL) {
     ran(k, TS_TAKEN);
-    c->pc = PLAYER_OUT_SHOW_PC;
+    stop(c, k, PLAYER_OUT_SHOW_PC);
     return;
   }
   PORT_COVER(player_out_forever);
@@ -3618,51 +3646,50 @@ void player_out_slept(Wram* w, const Rom* rom, PortCpu* c,
 void player_out_filed(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, PLAYER_OUT_DP_RECORD));
   ran(k, TS_LDA_DP);
-  c->pc = PLAYER_OUT_FREE_CALL_PC;
+  stop_a(c, k, PLAYER_OUT_FREE_CALL_PC, page(w, c, PLAYER_OUT_DP_RECORD));
 }
 
 void player_out_freed(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, PLAYER_OUT_DP_SECOND));
   ran(k, TS_LDA_DP);
-  c->pc = PLAYER_OUT_FREE_2_CALL_PC;
+  stop_a(c, k, PLAYER_OUT_FREE_2_CALL_PC, page(w, c, PLAYER_OUT_DP_SECOND));
 }
 
 // `PLA`, and the thread's `RTL`.
 static void player_out_ends(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, pull16(w, c));
+  c->a = pull16(w, c);
+  set_nz16(c, c->a);
   ran(k, TS_PLA);
-  c->pc = PLAYER_OUT_RTL_PC;
+  stop_return(c, k, PLAYER_OUT_RTL_PC);
 }
 
 // `$80:CF37`: its first weapon and its tenth item, read through the
-// inventory's pointer. Any of either is dropped where it was.
+// inventory's pointer. Any of either is dropped where it was, by
+// `$80:C97F`, which reads all three. The sum leaves C and V.
 void player_out_freed_2(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   const uint32_t at = ((uint32_t)c->db << 16) | page(w, c, PLAYER_OUT_DP_INVENTORY);
   const uint16_t weapon = bus_r16(w, rom, at);
   const uint16_t item = bus_r16(w, rom, at + PLAYER_OUT_ITEM);
-  ldx(c, 0);
-  ldy(c, PLAYER_OUT_ITEM);
   set_c(c, false);
-  lda(c, adc16(c, weapon, item));
+  const uint16_t any = adc16(c, weapon, item);
   ran(k, TS_OUT_DROPS);
-  if (c->a == 0) {
+  if (any == 0) {
     ran(k, TS_TAKEN);
+    // The `RTL` keeps the `LDX #0 : LDY #$12` of the read.
+    c->x = 0;
+    c->y = PLAYER_OUT_ITEM;
     player_out_ends(w, c, k);
     return;
   }
   PORT_COVER(player_out_drops);
   wram_w16(w, W_DROPPED_WEAPON, weapon);
   wram_w16(w, W_DROPPED_ITEM, item);
-  lda(c, PLAYER_OUT_DROP_RANGE);
-  ldx(c, page(w, c, PLAYER_OUT_DP_X));
-  ldy(c, page(w, c, PLAYER_OUT_DP_Y));
   ran(k, TS_OUT_DROPPED);
-  c->pc = PLAYER_OUT_DROP_CALL_PC;
+  stop_axy(c, k, PLAYER_OUT_DROP_CALL_PC, PLAYER_OUT_DROP_RANGE,
+           page(w, c, PLAYER_OUT_DP_X), page(w, c, PLAYER_OUT_DP_Y));
 }
 
 // `$80:CF59`: back from the drop, and the end.
@@ -3681,28 +3708,43 @@ static void count(Wram* w, PortCpu* c, uint16_t at, int by) {
   set_nz16(c, n);
 }
 
+// `$80:C7D9`, the killer paid: it reads X, the worth, and the sign of A,
+// who killed it.
+static void pay(PortCpu* c, ThreadStretchWork* k, uint32_t pc,
+                uint16_t worth, uint16_t killer) {
+  c->x = worth;
+  c->a = killer;
+  set_nz16(c, killer);
+  stop_with(c, k, pc, TS_READS_A | TS_READS_X);
+}
+
+// `LDA dp : CMP #$FFFF`: a second record, or none. A keeps it, for the
+// `JSL` that frees it or the `RTL` after.
+static uint16_t second_of(Wram* w, PortCpu* c, uint8_t at) {
+  const uint16_t second = page(w, c, at);
+  c->a = second;
+  cmp16(c, second, 0xffffu);
+  return second;
+}
+
 // `$81:CCF7`: a fate that is not zero, in A. Negative is nothing to pay.
 void slime_fate(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   if (branches(c, PORT_P_N, k)) {
     PORT_COVER(slime_died_unpaid);
-    c->pc = SLIME_RECORD_END_PC;
+    stop(c, k, SLIME_RECORD_END_PC);
     return;
   }
   PORT_COVER(slime_died_paid);
   count(w, c, W_SLIMES_KILLED, 1);
-  ldx(c, SLIME_WORTH);
-  lda(c, page(w, c, SLIME_DP_KILLER));
   ran(k, TS_SLIME_SCORED);
-  c->pc = SLIME_SCORED_CALL_PC;
+  pay(c, k, SLIME_SCORED_CALL_PC, SLIME_WORTH, page(w, c, SLIME_DP_KILLER));
 }
 
 // `LDA #$0000 : TAY`, to `JSL thread_set_handler`: no handler.
 static void unhandled(PortCpu* c, ThreadStretchWork* k, uint32_t call) {
-  lda(c, 0);
-  ldy(c, c->a);
   ran(k, TS_UNHANDLED);
-  c->pc = call;
+  stop_ay(c, k, call, 0, 0);
 }
 
 // `$81:F1DB`: one fewer decoy out, and no handler.
@@ -3726,20 +3768,19 @@ void creature_unhandled(Wram* w, const Rom* rom, PortCpu* c,
 }
 
 // `$81:AC32`: the werewolf's second record freed, if it has one, and on to
-// being paid.
+// being paid, which loads what it uses.
 void werewolf_unhandled(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, WEREWOLF_DP_SECOND));
-  cmp16(c, c->a, 0xffffu);
+  const uint16_t second = second_of(w, c, WEREWOLF_DP_SECOND);
   ran(k, TS_WOLF_SECOND);
-  if (c->a == 0xffffu) {
+  if (second == 0xffffu) {
     ran(k, TS_TAKEN);
-    c->pc = WEREWOLF_SCORED_PC;
+    stop(c, k, WEREWOLF_SCORED_PC);
     return;
   }
   PORT_COVER(werewolf_second_freed);
-  c->pc = WEREWOLF_SECOND_FREE_PC;
+  stop_with(c, k, WEREWOLF_SECOND_FREE_PC, TS_READS_A);
 }
 
 // `$81:988F`: one more chainsaw maniac killed, and the killer paid.
@@ -3747,44 +3788,46 @@ void chainsaw_unhandled(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)rom;
   count(w, c, W_CHAINSAWS_KILLED, 1);
-  ldx(c, CHAINSAW_WORTH);
-  lda(c, page(w, c, CHAINSAW_DP_KILLER));
   ran(k, TS_CHAINSAW_SCORED);
-  c->pc = CHAINSAW_SCORED_CALL_PC;
+  pay(c, k, CHAINSAW_SCORED_CALL_PC, CHAINSAW_WORTH,
+      page(w, c, CHAINSAW_DP_KILLER));
 }
 
-// `$81:989B`: counted by the side that killed it, as `$80:9D6A` finds the
-// side; nothing can touch it, and its last pictures.
+// `LDA dp : AND #$8000 : ASL A : ROL A : ROL A`, bit 15 of who killed it
+// doubled, and `$80:9D6A`, which finds that side: 0 for the one in `$1E84`,
+// 2 for the other. The compare's carry is left.
+static uint16_t killer_side(Wram* w, PortCpu* c, ThreadStretchWork* k,
+                            uint16_t killer) {
+  const uint16_t side = (killer & 0x8000u) ? 2 : 0;
+  set_c(c, false);
+  cmp16(c, side, wram_r16(w, W_SCORE_SLOT_SIDE));
+  ran(k, TS_KILLER_SIDE);
+  uint16_t at = 0;
+  if (side == wram_r16(w, W_SCORE_SLOT_SIDE)) {
+    ran(k, TS_TAKEN);
+  } else {
+    at = 2;
+    ran(k, TS_KILLER_OTHER);
+  }
+  ran(k, TS_RTL);
+  return at;
+}
+
+// `$81:989B`: counted by the side that killed it; nothing can touch it, and
+// its last pictures.
 void chainsaw_scored(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(chainsaw_counted);
-  // `AND #$8000 : ASL A : ROL A : ROL A`: bit 15, doubled.
-  const bool side_b = (page(w, c, CHAINSAW_DP_KILLER) & 0x8000u) != 0;
-  set_c(c, false);
-  lda(c, side_b ? 2 : 0);
+  const uint16_t killer = page(w, c, CHAINSAW_DP_KILLER);
   ran(k, TS_CHAINSAW_SIDE);
-  ldx(c, 0);
-  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
-  ran(k, TS_KILLER_SIDE);
-  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
-    ran(k, TS_TAKEN);
-  } else {
-    ldx(c, 2);
-    ran(k, TS_KILLER_OTHER);
-  }
-  ran(k, TS_RTL);
-  const uint16_t kills = (uint16_t)(W_CHAINSAW_KILLS_BY_SIDE + c->x);
-  count(w, c, kills, 1);
+  const uint16_t at = killer_side(w, c, k, killer);
+  count(w, c, (uint16_t)(W_CHAINSAW_KILLS_BY_SIDE + at), 1);
   const uint16_t record = page(w, c, CHAINSAW_DP_RECORD);
-  ldy(c, record);
-  lda(c, 0);
-  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), c->a);
-  lda(c, CHAINSAW_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), c->a);
-  lda(c, CHAINSAW_LAST_PICTURES);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), 0);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), CHAINSAW_PICTURE_BANK);
   ran(k, TS_CHAINSAW_COUNTED);
-  c->pc = CHAINSAW_LAST_PICTURES_CALL_PC;
+  stop_a(c, k, CHAINSAW_LAST_PICTURES_CALL_PC, CHAINSAW_LAST_PICTURES);
 }
 
 // `$81:8EF0`: a zombie nobody killed, or one paid for: its record freed.
@@ -3793,22 +3836,24 @@ void zombie_unscored(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   const bool clone = c->pc == CLONE_UNSCORED_PC;
-  lda(c, page(w, c, ZOMBIE_DP_RECORD));
   ran(k, TS_LDA_DP);
-  c->pc = clone ? CLONE_FREE_CALL_PC : ZOMBIE_FREE_CALL_PC;
+  stop_a(c, k, clone ? CLONE_FREE_CALL_PC : ZOMBIE_FREE_CALL_PC,
+         page(w, c, ZOMBIE_DP_RECORD));
 }
 
 // `$81:8EF6`, or `$81:8F76`: and its weight given back, to the thread's
-// `RTL`.
+// `RTL`, with A the load.
 void zombie_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const bool clone = c->pc == CLONE_FREED_PC;
   PORT_COVER_IF(clone, clone_freed, zombie_freed);
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), ZOMBIE_8ED5_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
+  const uint16_t load = sbc16(c, wram_r16(w, W_SPAWN_LOAD), ZOMBIE_8ED5_LOAD);
+  wram_w16(w, W_SPAWN_LOAD, load);
   ran(k, TS_ZOMBIE_FREED);
-  c->pc = clone ? CLONE_RTL_PC : ZOMBIE_RTL_PC;
+  c->a = load;
+  set_nz16(c, load);
+  stop_return(c, k, clone ? CLONE_RTL_PC : ZOMBIE_RTL_PC);
 }
 
 // `$81:AC48`: a werewolf a player killed, after it is paid for: one more
@@ -3820,14 +3865,10 @@ void werewolf_counted(Wram* w, const Rom* rom, PortCpu* c,
   PORT_COVER(werewolf_counted);
   count(w, c, W_WEREWOLVES_KILLED, 1);
   const uint16_t record = page(w, c, WEREWOLF_DP_RECORD);
-  ldy(c, record);
-  lda(c, 0);
-  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), c->a);
-  lda(c, WEREWOLF_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), c->a);
-  lda(c, WEREWOLF_SFX);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), 0);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), WEREWOLF_PICTURE_BANK);
   ran(k, TS_WOLF_COUNTED);
-  c->pc = WEREWOLF_COUNTED_SOUND_PC;
+  stop_a(c, k, WEREWOLF_COUNTED_SOUND_PC, WEREWOLF_SFX);
 }
 
 // `$81:AC60`: ...and its last pictures.
@@ -3835,37 +3876,24 @@ void werewolf_heard(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, WEREWOLF_LAST_PICTURES);
   ran(k, TS_WOLF_LAST);
-  c->pc = WEREWOLF_LAST_PICTURES_CALL_PC;
+  stop_a(c, k, WEREWOLF_LAST_PICTURES_CALL_PC, WEREWOLF_LAST_PICTURES);
 }
 
 // `$82:EF66`: the vampire a player killed, after it is paid for: one more
-// killed, and one more by the side that killed it, as `$80:9D6A` finds the
-// side; on to its end.
+// killed, and one more by the side that killed it; on to its end, which
+// loads what it uses.
 void vampire_counted(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(vampire_counted);
   count(w, c, W_VAMPIRES_KILLED, 1);
-  // `LDA $34 : AND #$8000 : ASL A : ROL A : ROL A`: bit 15, doubled.
-  const bool side_b = (page(w, c, VAMPIRE_DP_KILLER) & 0x8000u) != 0;
-  set_c(c, false);
-  lda(c, side_b ? 2 : 0);
+  const uint16_t killer = page(w, c, VAMPIRE_DP_KILLER);
   ran(k, TS_VAMPIRE_COUNTED);
-  ldx(c, 0);
-  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
-  ran(k, TS_KILLER_SIDE);
-  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
-    ran(k, TS_TAKEN);
-  } else {
-    ldx(c, 2);
-    ran(k, TS_KILLER_OTHER);
-  }
-  ran(k, TS_RTL);
-  count(w, c, (uint16_t)(W_VAMPIRE_KILLS_BY_SIDE + c->x), 1);
+  const uint16_t at = killer_side(w, c, k, killer);
+  count(w, c, (uint16_t)(W_VAMPIRE_KILLS_BY_SIDE + at), 1);
   ran(k, TS_VAMPIRE_SIDE_COUNTED);
-  c->pc = VAMPIRE_COUNTED_END_PC;
+  stop(c, k, VAMPIRE_COUNTED_END_PC);
 }
 
 // `$81:E4C1`: dead, and told of nothing more.
@@ -3873,93 +3901,83 @@ void fishman_fate(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   PORT_COVER(fishman_died);
-  lda(c, 0);
-  ldy(c, c->a);
   ran(k, TS_FISH_FATE);
-  c->pc = FISHMAN_UNHANDLED_CALL_PC;
+  stop_ay(c, k, FISHMAN_UNHANDLED_CALL_PC, 0, 0);
+}
+
+// Its weight given back, and its record to be freed: the difference leaves
+// C and V.
+static void weight_back(Wram* w, PortCpu* c, ThreadStretchWork* k,
+                        uint16_t load, uint8_t record_at, int block,
+                        uint32_t pc) {
+  set_c(c, true);
+  wram_w16(w, W_SPAWN_LOAD, sbc16(c, wram_r16(w, W_SPAWN_LOAD), load));
+  ran(k, block);
+  stop_a(c, k, pc, page(w, c, record_at));
 }
 
 // `$81:98BF`: the maniac's weight given back, and its record to be freed.
 void chainsaw_ended(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(chainsaw_ended);
-  set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), CHAINSAW_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, CHAINSAW_DP_RECORD));
-  ran(k, TS_CHAINSAW_ENDED);
-  c->pc = CHAINSAW_FREE_CALL_PC;
+  weight_back(w, c, k, CHAINSAW_LOAD, CHAINSAW_DP_RECORD, TS_CHAINSAW_ENDED,
+              CHAINSAW_FREE_CALL_PC);
 }
 
 // `$81:98D1`: its second record freed, if it has one, or its `RTL`.
 void chainsaw_freed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, CHAINSAW_DP_SECOND));
-  cmp16(c, c->a, 0xffffu);
+  const uint16_t second = second_of(w, c, CHAINSAW_DP_SECOND);
   ran(k, TS_CHAINSAW_SECOND);
-  if (c->a == 0xffffu) {
+  if (second == 0xffffu) {
     ran(k, TS_TAKEN);
-    c->pc = CHAINSAW_RTL_PC;
+    stop_return(c, k, CHAINSAW_RTL_PC);
     return;
   }
   PORT_COVER(chainsaw_second_freed);
-  c->pc = CHAINSAW_SECOND_FREE_PC;
+  stop_with(c, k, CHAINSAW_SECOND_FREE_PC, TS_READS_A);
 }
 
 // `LDA $42 : CMP #$FFFF : BEQ`: is there a second record? True if so.
 static bool second_record(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, FISHMAN_DP_SECOND));
-  cmp16(c, c->a, 0xffffu);
+  const uint16_t second = second_of(w, c, FISHMAN_DP_SECOND);
   ran(k, TS_FISH_SECOND);
-  if (c->a != 0xffffu) return true;
+  if (second != 0xffffu) return true;
   ran(k, TS_TAKEN);
   return false;
 }
 
-// `$81:E4C9`: the second record freed, and on to being paid.
+// `$81:E4C9`: the second record freed, and on to being paid, which loads
+// what it uses.
 void fishman_unhandled(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
   if (second_record(w, c, k)) {
     PORT_COVER(fishman_second_freed);
-    c->pc = FISHMAN_SECOND_FREE_PC;
+    stop_with(c, k, FISHMAN_SECOND_FREE_PC, TS_READS_A);
     return;
   }
-  c->pc = FISHMAN_SCORED_PC;
+  stop(c, k, FISHMAN_SCORED_PC);
 }
 
 // `$81:E4DF` and `$81:E572`: counted, by the side that killed it, and
-// heard. `$80:9D6A` finds the side: 0 for the one in `$1E84`, 2 for the
-// other.
+// heard.
 void fishman_counted(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(fishman_counted);
   wram_w16(w, W_FISHMEN_KILLED, (uint16_t)(wram_r16(w, W_FISHMEN_KILLED) + 1));
-  // `AND #$8000 : ASL : ROL : ROL`: bit 15 of who killed it, doubled.
-  const uint16_t side = (page(w, c, FISHMAN_DP_KILLER) & 0x8000u) ? 2 : 0;
-  set_c(c, false);
-  lda(c, side);
+  const uint16_t killer = page(w, c, FISHMAN_DP_KILLER);
   ran(k, TS_FISH_COUNTED);
-  ldx(c, 0);
-  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
-  ran(k, TS_KILLER_SIDE);
-  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
-    ran(k, TS_TAKEN);
-  } else {
-    ldx(c, 2);
-    ran(k, TS_KILLER_OTHER);
-  }
-  ran(k, TS_RTL);
-  const uint16_t kills = (uint16_t)(W_KILLS_BY_SIDE + c->x);
+  const uint16_t at = killer_side(w, c, k, killer);
+  const uint16_t kills = (uint16_t)(W_KILLS_BY_SIDE + at);
   wram_w16(w, kills, (uint16_t)(wram_r16(w, kills) + 1));
-  ldy(c, page(w, c, FISHMAN_DP_RECORD));
-  lda(c, 0);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), c->a);
-  lda(c, FISHMAN_SOUND);
+  wram_w16(w, (uint16_t)(page(w, c, FISHMAN_DP_RECORD) + ACTOR_COLLIDE_ID), 0);
   ran(k, TS_FISH_UNTOUCHABLE);
-  c->pc = c->pc == FISHMAN_COUNTED_PC ? FISHMAN_SOUND_CALL_PC
-                                      : FISHMAN_PATROL_SOUND_CALL_PC;
+  stop_a(c, k,
+         c->pc == FISHMAN_COUNTED_PC ? FISHMAN_SOUND_CALL_PC
+                                     : FISHMAN_PATROL_SOUND_CALL_PC,
+         FISHMAN_SOUND);
 }
 
 // `$81:E59A`: the patrol's weight given back, and its record freed.
@@ -3967,12 +3985,8 @@ void fishman_patrol_ended(Wram* w, const Rom* rom, PortCpu* c,
                           ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(fishman_patrol_ended);
-  set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), FISHMAN_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, FISHMAN_DP_RECORD));
-  ran(k, TS_FISH_ENDED);
-  c->pc = FISHMAN_PATROL_FREE_PC;
+  weight_back(w, c, k, FISHMAN_LOAD, FISHMAN_DP_RECORD, TS_FISH_ENDED,
+              FISHMAN_PATROL_FREE_PC);
 }
 
 // `$81:E5AC`: and the second record, by `JML`, or the thread's `RTL`.
@@ -3981,10 +3995,10 @@ void fishman_patrol_freed(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   if (second_record(w, c, k)) {
     PORT_COVER(fishman_patrol_second_freed);
-    c->pc = FISHMAN_PATROL_SECOND_FREE_PC;
+    stop_with(c, k, FISHMAN_PATROL_SECOND_FREE_PC, TS_READS_A);
     return;
   }
-  c->pc = FISHMAN_PATROL_RTL_PC;
+  stop_return(c, k, FISHMAN_PATROL_RTL_PC);
 }
 
 // `$81:F808`: its weight, and its sound.
@@ -3992,9 +4006,8 @@ void bolt_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(bolt_entered);
   load_up(w, c, BOLT_BUDGET);
-  lda(c, BOLT_SOUND);
   ran(k, TS_BOLT_ENTER);
-  c->pc = BOLT_SOUND_CALL_PC;
+  stop_a(c, k, BOLT_SOUND_CALL_PC, BOLT_SOUND);
 }
 
 // `$81:F819`: `JSR $F89D`, to its record.
@@ -4002,7 +4015,7 @@ void bolt_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, BOLT_MADE_RETURN);
   ran(k, TS_JSR);
-  c->pc = BOLT_ALLOC_PC;
+  stop(c, k, BOLT_ALLOC_PC);
 }
 
 // `$81:F8A1`: its record, its handler, and back to its first sleep.
@@ -4022,9 +4035,8 @@ void bolt_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
            rom_word(rom, BOLT_PICTURES + 2u * way));
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), BOLT_PICTURE_BANK);
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD), wram_r16(w, W_SCHED_CUR_TASK));
-  ldx(c, page(w, c, BOLT_DP_PLAYER));
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID),
-           rom_word(rom, BOLT_IDS + c->x));
+           rom_word(rom, BOLT_IDS + page(w, c, BOLT_DP_PLAYER)));
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       BOLT_DRAWN));
@@ -4032,26 +4044,25 @@ void bolt_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, BOLT_DP_WHICH, 0);
   set_page(w, c, BOLT_DP_PICTURE_LEFT, 0);
   set_page(w, c, BOLT_DP_FRAMES_LEFT, BOLT_FRAMES);
-  c->a = BOLT_HANDLER;
-  ldy(c, BOLT_HANDLER_BANK);
   ran(k, TS_BOLT_MADE);
+  c->a = BOLT_HANDLER;
+  c->y = BOLT_HANDLER_BANK;
+  set_nz16(c, BOLT_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   pull16(w, c);
   ran(k, TS_RTS);
-  lda(c, 0x0001);
   ran(k, TS_LDA_IMM);
-  c->pc = BOLT_SLEEP_PC;
+  stop_a(c, k, BOLT_SLEEP_PC, 0x0001);
 }
 
 // `$80:89C2`: the screen dimmed, and on to the first wait.
 void pause_dim(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(pause_dimmed);
-  lda(c, PAUSE_DIM);
-  wram_w16(w, W_BRIGHTNESS_SHADOW, c->a);
+  wram_w16(w, W_BRIGHTNESS_SHADOW, PAUSE_DIM);
   ran(k, TS_PAUSE_DIM);
-  c->pc = PAUSE_HELD_PC;
+  stop_nz(c, k, PAUSE_HELD_PC, PAUSE_DIM);
 }
 
 // `$80:89E9`: the volume back up.
@@ -4059,78 +4070,83 @@ void pause_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   PORT_COVER(pause_over);
-  lda(c, PAUSE_VOLUME_UP);
   ran(k, TS_LDA_IMM);
-  c->pc = PAUSE_VOLUME_UP_CALL_PC;
+  stop_a(c, k, PAUSE_VOLUME_UP_CALL_PC, PAUSE_VOLUME_UP);
 }
 
 // `$80:89F0`: the screen bright again, and the `RTL`.
 void pause_resumed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(pause_resumed);
-  lda(c, PAUSE_BRIGHT);
-  wram_w16(w, W_BRIGHTNESS_SHADOW, c->a);
+  wram_w16(w, W_BRIGHTNESS_SHADOW, PAUSE_BRIGHT);
   ran(k, TS_PAUSE_BRIGHT);
-  c->pc = PAUSE_RTL_PC;
+  c->a = PAUSE_BRIGHT;
+  set_nz16(c, PAUSE_BRIGHT);
+  stop_return(c, k, PAUSE_RTL_PC);
 }
 
-// `$80:8537`: the main loop's two questions, after the HUD's refresh.
+// `$80:8537`: the main loop's two questions, after the HUD's refresh. With
+// nobody in the game, `SEC : RTL` with A nought; with no neighbours left,
+// the level's end; otherwise a sleep.
 void main_frame_rest(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(wram_r16(w, W_HUD_PANEL_ON) |
-                    wram_r16(w, W_HUD_PANEL_ON + 2)));
+  const uint16_t players = wram_r16(w, W_HUD_PANEL_ON) |
+                           wram_r16(w, W_HUD_PANEL_ON + 2);
   ran(k, TS_MAIN_PLAYERS);
-  if (c->a == 0) {
+  if (players == 0) {
     PORT_COVER(main_frame_rest_nobody);
     ran(k, TS_TAKEN);
-    c->pc = MAINLOOP_NO_PLAYERS_PC;
+    c->a = players;
+    set_nz16(c, players);
+    stop_return(c, k, MAINLOOP_NO_PLAYERS_PC);
     return;
   }
-  lda(c, wram_r16(w, W_NEIGHBOURS_LEFT));
+  const uint16_t left = wram_r16(w, W_NEIGHBOURS_LEFT);
   ran(k, TS_MAIN_NEIGHBOURS);
-  if (c->a == 0) {
+  if (left == 0) {
     PORT_COVER(main_frame_rest_saved);
-    c->pc = MAINLOOP_NO_NEIGHBOURS_PC;
+    stop_nz(c, k, MAINLOOP_NO_NEIGHBOURS_PC, left);
     return;
   }
   PORT_COVER(main_frame_rest);
   ran(k, TS_TAKEN);
-  lda(c, MAINLOOP_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = MAINLOOP_YIELD_PC;
+  stop_a(c, k, MAINLOOP_YIELD_PC, MAINLOOP_YIELD_TICKS);
 }
 
-// `$80:F9D0`: a point of health, if they have one.
+// `$80:F9D0`: a point of health, if they have one, and the sound. With none
+// the `RTS`, with A nought and X the player.
 void stung(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  ldx(c, page(w, c, STUNG_DP_PLAYER));
-  const uint16_t health = wram_r16(w, (uint16_t)(W_PLAYER_HEALTH + c->x));
-  lda(c, health);
+  const uint16_t player = page(w, c, STUNG_DP_PLAYER);
+  const uint16_t health = wram_r16(w, (uint16_t)(W_PLAYER_HEALTH + player));
   ran(k, TS_STUNG);
   if (health == 0) {
     PORT_COVER(stung_spared);
     ran(k, TS_TAKEN);
-    c->pc = STUNG_SPARED_PC;
+    c->a = health;
+    c->x = player;
+    set_nz16(c, health);
+    stop_return(c, k, STUNG_SPARED_PC);
     return;
   }
   PORT_COVER(stung);
-  wram_w16(w, (uint16_t)(W_PLAYER_HEALTH + c->x), (uint16_t)(health - 1));
-  lda(c, STUNG_SOUND);
+  wram_w16(w, (uint16_t)(W_PLAYER_HEALTH + player), (uint16_t)(health - 1));
   ran(k, TS_STUNG_HURT);
-  c->pc = STUNG_SOUND_CALL_PC;
+  stop_a(c, k, STUNG_SOUND_CALL_PC, STUNG_SOUND);
 }
 
 // `$80:F9E2`: the picture, and `JSR player_unhandled`.
 void stung_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(stung_heard);
-  c->x = page(w, c, STUNG_DP_WAY);
-  c->y = page(w, c, STUNG_DP_RECORD);
-  lda(c, rom_word(rom, STUNG_PICTURES + c->x));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
+  const uint16_t way = page(w, c, STUNG_DP_WAY);
+  const uint16_t record = page(w, c, STUNG_DP_RECORD);
+  const uint16_t picture = rom_word(rom, STUNG_PICTURES + way);
+  wram_w16(w, (uint16_t)(record + ACTOR_META), picture);
   push16(w, c, STUNG_HEARD_RETURN);
   ran(k, TS_STUNG_SHOWN);
-  c->pc = STUNG_UNHANDLED_PC;
+  stop_nz(c, k, STUNG_UNHANDLED_PC, picture);
 }
 
 // `$80:F9F2`: 75 ticks.
@@ -4138,9 +4154,8 @@ void stung_held(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   PORT_COVER(stung_held);
-  lda(c, STUNG_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = STUNG_YIELD_PC;
+  stop_a(c, k, STUNG_YIELD_PC, STUNG_TICKS);
 }
 
 // `$81:C6D9`: `JMP $C6EC`, and the state for its next pass.
@@ -4149,33 +4164,36 @@ void footballer_off_pictured(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   PORT_COVER(footballer_off_pictured);
   ran(k, TS_JMP);
-  lda(c, FOOTBALLER_STATE_SENT_OFF);
-  set_page(w, c, FOOTBALLER_DP_STATE, c->a);
+  set_page(w, c, FOOTBALLER_DP_STATE, FOOTBALLER_STATE_SENT_OFF);
   ran(k, TS_FOOTBALLER_OFF);
-  c->pc = FOOTBALLER_OFF_RTS_PC;
+  c->a = FOOTBALLER_STATE_SENT_OFF;
+  set_nz16(c, FOOTBALLER_STATE_SENT_OFF);
+  stop_return(c, k, FOOTBALLER_OFF_RTS_PC);
 }
 
-// `$81:BAEC`.
+// `$81:BAEC`: its flashing look, and a sleep.
 void ant_flash(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(ant_flash);
-  c->y = page(w, c, ANT_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_ATTR), ANT_FLASH_ATTR);
-  lda(c, ANT_FLASH_TICKS);
+  wram_w16(w, (uint16_t)(page(w, c, ANT_DP_RECORD) + ACTOR_ATTR),
+           ANT_FLASH_ATTR);
   ran(k, TS_ANT_FLASH);
-  c->pc = ANT_FLASH_YIELD_PC;
+  stop_a(c, k, ANT_FLASH_YIELD_PC, ANT_FLASH_TICKS);
 }
 
-// `$81:BAFB`: carry clear, back to the thread.
+// `$81:BAFB`: carry clear, back to the thread, with A nought and Y the
+// record.
 void ant_flashed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(ant_flashed);
-  c->y = page(w, c, ANT_DP_RECORD);
-  lda(c, 0);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_ATTR), 0);
+  const uint16_t record = page(w, c, ANT_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_ATTR), 0);
   set_c(c, false);
   ran(k, TS_ANT_FLASHED);
-  c->pc = ANT_FLASHED_RTL_PC;
+  c->a = 0;
+  c->y = record;
+  set_nz16(c, 0);
+  stop_return(c, k, ANT_FLASHED_RTL_PC);
 }
 
 // `$81:983A`: its weight, seven passes to its first picture, and a record.
@@ -4183,14 +4201,15 @@ void chainsaw_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(chainsaw_entered);
   load_up(w, c, CHAINSAW_LOAD);
-  lda(c, CHAINSAW_FIRST_PICTURE_WAIT);
-  set_page(w, c, CHAINSAW_DP_PICTURE_WAIT, c->a);
+  set_page(w, c, CHAINSAW_DP_PICTURE_WAIT, CHAINSAW_FIRST_PICTURE_WAIT);
   push16(w, c, CHAINSAW_MADE_RETURN);
   ran(k, TS_CHAINSAW_ENTER);
-  c->pc = CHAINSAW_RECORD_CALL_PC;
+  stop_nz(c, k, CHAINSAW_RECORD_CALL_PC, CHAINSAW_FIRST_PICTURE_WAIT);
 }
 
-// `$81:9733`: where it is, its record, and its first state.
+// `$81:9733`: where it is, its record, and its first state. The state is
+// set by `$81:9215`, whose `RTS` goes to `$81:9854`, and neither reads a
+// register.
 void chainsaw_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(chainsaw_made);
@@ -4208,58 +4227,51 @@ void chainsaw_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       ACTOR_DRAW));
-  c->y = record;
   wram_w16(w, (uint16_t)(record + ACTOR_ATTR), CHAINSAW_ATTR);
   set_page(w, c, CHAINSAW_DP_7E, 0);
   set_page(w, c, CHAINSAW_DP_KILLER, 0);
   set_page(w, c, CHAINSAW_DP_HEALTH, CHAINSAW_HEALTH);
   set_page(w, c, CHAINSAW_DP_SAW, 0xffffu);
-  lda(c, CHAINSAW_4A);
-  set_page(w, c, CHAINSAW_DP_4A, c->a);
+  set_page(w, c, CHAINSAW_DP_4A, CHAINSAW_4A);
   // The second `ASL` of the place down leaves the carry.
   set_c(c, (y & 0x4000u) != 0);
   pull16(w, c);
   ran(k, TS_CHAINSAW_MADE);
   // Back in the start: its way, and the state that wanders.
-  lda(c, CHAINSAW_START_WAY);
-  set_page(w, c, CHAINSAW_DP_WAY, c->a);
+  set_page(w, c, CHAINSAW_DP_WAY, CHAINSAW_START_WAY);
   push16(w, c, (uint16_t)(CHAINSAW_SET_PC - 1));
   ran(k, TS_CHAINSAW_WAYS);
-  c->pc = CHAINSAW_WANDER_CALL_PC;
+  stop_nz(c, k, CHAINSAW_WANDER_CALL_PC, CHAINSAW_START_WAY);
 }
 
 // `$81:9854`: its entry in the level's list.
 void chainsaw_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(chainsaw_set);
-  lda(c, page(w, c, CHAINSAW_DP_LIST));
   ran(k, TS_LDA_DP);
-  c->pc = CHAINSAW_MARK_CALL_PC;
+  stop_a(c, k, CHAINSAW_MARK_CALL_PC, page(w, c, CHAINSAW_DP_LIST));
 }
 
 // `$81:985A`: `JSR $9811`, which sounds it on a level with no samples of
-// its own, and asks for its first pictures.
+// its own, and asks for its first pictures. The compare's carry is left.
 void chainsaw_marked(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, (uint16_t)(CHAINSAW_SHOWN_RETURN));
   ran(k, TS_JSR);
   const uint16_t sounds = wram_r16(w, W_APU_SOUNDS);
-  lda(c, sounds);
   cmp16(c, sounds, 0);
   ran(k, TS_CHAINSAW_SOUND_TEST);
   if (sounds == 0) {
     PORT_COVER(chainsaw_sounded);
-    lda(c, CHAINSAW_SOUND);
     ran(k, TS_LDA_IMM);
-    c->pc = CHAINSAW_SOUND_CALL_PC;
+    stop_a(c, k, CHAINSAW_SOUND_CALL_PC, CHAINSAW_SOUND);
     return;
   }
   PORT_COVER(chainsaw_unheard);
   ran(k, TS_TAKEN);
-  lda(c, CHAINSAW_FIRST_PICTURES);
   ran(k, TS_LDA_IMM);
-  c->pc = CHAINSAW_PICTURES_CALL_PC;
+  stop_a(c, k, CHAINSAW_PICTURES_CALL_PC, CHAINSAW_FIRST_PICTURES);
 }
 
 // `$81:9820`: back from the sound.
@@ -4267,9 +4279,8 @@ void chainsaw_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
   PORT_COVER(chainsaw_heard);
-  lda(c, CHAINSAW_FIRST_PICTURES);
   ran(k, TS_LDA_IMM);
-  c->pc = CHAINSAW_PICTURES_CALL_PC;
+  stop_a(c, k, CHAINSAW_PICTURES_CALL_PC, CHAINSAW_FIRST_PICTURES);
 }
 
 // `$81:9827`: back in the start, what can touch it and its handler.
@@ -4278,12 +4289,11 @@ void chainsaw_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(chainsaw_shown);
   pull16(w, c);
   ran(k, TS_RTS);
-  const uint16_t record = page(w, c, CHAINSAW_DP_RECORD);
-  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), CHAINSAW_COLLIDE_ID);
-  c->a = CHAINSAW_HANDLER;
-  ldy(c, CHAINSAW_HANDLER_BANK);
+  wram_w16(w, (uint16_t)(page(w, c, CHAINSAW_DP_RECORD) + ACTOR_COLLIDE_ID),
+           CHAINSAW_COLLIDE_ID);
   ran(k, TS_CHAINSAW_HANDLER);
-  c->pc = CHAINSAW_HANDLER_CALL_PC;
+  stop_ay(c, k, CHAINSAW_HANDLER_CALL_PC, CHAINSAW_HANDLER,
+          CHAINSAW_HANDLER_BANK);
 }
 
 // `$81:986F`: the first sleep.
@@ -4292,26 +4302,26 @@ void chainsaw_handled(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   PORT_COVER(chainsaw_handled);
   set_page(w, c, 0x2c, 0);
-  lda(c, CHAINSAW_YIELD_TICKS);
   ran(k, TS_CHAINSAW_FIRST);
-  c->pc = CHAINSAW_YIELD_PC;
+  stop_a(c, k, CHAINSAW_YIELD_PC, CHAINSAW_YIELD_TICKS);
 }
 
-// `$81:D708`: with room, its weight and a record asked for.
+// `$81:D708`: with no room it ends; with room, its weight and a record
+// asked for.
 void walker_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   ran(k, TS_BRANCH);
   if (flag(c, PORT_P_C)) {
     PORT_COVER(walker_no_room);
     ran(k, TS_TAKEN);
-    c->pc = WALKER_NO_ROOM_PC;
+    stop_return(c, k, WALKER_NO_ROOM_PC);
     return;
   }
   PORT_COVER(walker_entered);
-  load_up(w, c, WALKER_LOAD);
+  const uint16_t load = load_up(w, c, WALKER_LOAD);
   push16(w, c, WALKER_MADE_RETURN);
   ran(k, TS_WALKER_ENTER);
-  c->pc = WALKER_ALLOC_PC;
+  stop_nz(c, k, WALKER_ALLOC_PC, load);
 }
 
 // `$81:D691`: its record, and its first pictures asked for.
@@ -4326,18 +4336,18 @@ void walker_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, WALKER_DP_ENDED, 0);
   set_page(w, c, WALKER_DP_SCORED, 0);
   set_page(w, c, 0x7e, 0);
-  lda(c, WALKER_FIRST_PICTURES);
   ran(k, TS_WALKER_MADE);
-  c->pc = WALKER_PICTURES_CALL_PC;
+  stop_a(c, k, WALKER_PICTURES_CALL_PC, WALKER_FIRST_PICTURES);
 }
 
 // `$81:D6E5`: its handler, the way it first walks, and the first sleep.
 void walker_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(walker_shown);
-  c->a = WALKER_HANDLER;
-  ldy(c, WALKER_HANDLER_BANK);
   ran(k, TS_WALKER_SHOWN);
+  c->a = WALKER_HANDLER;
+  c->y = WALKER_HANDLER_BANK;
+  set_nz16(c, WALKER_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   pull16(w, c);
@@ -4345,19 +4355,17 @@ void walker_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, WALKER_DRAW_RETURN);
   ran(k, TS_JSR);
   ran(k, TS_WALKER_DRAW);
-  draw(w, c, k);
-  // One of the four straight ways: up, right, down or left, doubled.
-  lda(c, asl16(c, (uint16_t)(c->a & 0x0003u)));
-  lda(c, (uint16_t)(asl16(c, c->a) + 2));
-  set_page(w, c, WALKER_DP_WAY, c->a);
-  lda(c, WALKER_STATE_WALK);
-  set_page(w, c, WALKER_DP_STATE, c->a);
+  // One of the four straight ways: up, right, down or left, doubled, and
+  // two on. The second `ASL` leaves C.
+  const uint16_t way =
+      (uint16_t)(asl16(c, asl16(c, (uint16_t)(draw(w, c, k) & 0x0003u))) + 2);
+  set_page(w, c, WALKER_DP_WAY, way);
+  set_page(w, c, WALKER_DP_STATE, WALKER_STATE_WALK);
   pull16(w, c);
   ran(k, TS_WALKER_WAY);
   set_page(w, c, WALKER_DP_SCORED, 0);
-  lda(c, WALKER_SLEEP_FRAMES);
   ran(k, TS_WALKER_FIRST);
-  c->pc = WALKER_SLEEP_PC;
+  stop_a(c, k, WALKER_SLEEP_PC, WALKER_SLEEP_FRAMES);
 }
 
 // `$80:DC1E`: covered, and a tick's sleep in `$80:F354`.
@@ -4367,47 +4375,57 @@ void slimed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   // What they fire with, the walk's pace and its timer, and `$5A`.
   static const uint8_t CLEARED[] = {0x1e, 0x20, 0x54, 0x56, 0x5a};
   for (unsigned i = 0; i < sizeof CLEARED; i++) set_page(w, c, CLEARED[i], 0);
-  c->y = page(w, c, SLIMED_DP_COVER);
-  c->x = page(w, c, SLIMED_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS),
-           (uint16_t)(wram_r16(w, (uint16_t)(c->x + ACTOR_FLAGS)) |
+  const uint16_t cover = page(w, c, SLIMED_DP_COVER);
+  const uint16_t record = page(w, c, SLIMED_DP_RECORD);
+  wram_w16(w, (uint16_t)(cover + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       SLIMED_COVER_OVER));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), SLIMED_COVER_PICTURE);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), SLIMED_COVER_BANK);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_X), page(w, c, SLIMED_DP_X));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_Y),
+  wram_w16(w, (uint16_t)(cover + ACTOR_META), SLIMED_COVER_PICTURE);
+  wram_w16(w, (uint16_t)(cover + ACTOR_META_BANK), SLIMED_COVER_BANK);
+  wram_w16(w, (uint16_t)(cover + ACTOR_X), page(w, c, SLIMED_DP_X));
+  wram_w16(w, (uint16_t)(cover + ACTOR_Y),
            (uint16_t)(page(w, c, SLIMED_DP_Y) + 1));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_Z), SLIMED_COVER_HEIGHT);
+  wram_w16(w, (uint16_t)(cover + ACTOR_Z), SLIMED_COVER_HEIGHT);
   set_page(w, c, SLIMED_DP_STATE, SLIMED_STATE);
   set_page(w, c, SLIMED_DP_ENDS_BY, SLIMED_ENDS_BY);
   set_page(w, c, SLIMED_DP_TICKS, SLIMED_TICKS);
   push16(w, c, SLIMED_REST_RETURN);
   ran(k, TS_SLIMED);
-  ldx(c, page(w, c, SLIMED_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + c->x), 0);
-  lda(c, 1);
+  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + page(w, c, SLIMED_DP_PLAYER)), 0);
   ran(k, TS_SLIMED_REST);
-  c->pc = SLIMED_YIELD_PC;
+  stop_a(c, k, SLIMED_YIELD_PC, 0x0001);
 }
 
 // `$80:F360`, back to the slime's `$80:DC63`: the word cleared again, and
-// what the player holds put aside.
+// what the player holds put aside: the swap reads A and Y. Then the
+// standing pose, which loads what it uses.
 void slimed_rested(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(slimed_rested);
-  ldx(c, page(w, c, SLIMED_DP_PLAYER));
-  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + c->x), 0);
+  const uint16_t player = page(w, c, SLIMED_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_PLAYER_FLAG + player), 0);
   pull16(w, c);
   ran(k, TS_SLIMED_RESTED);
-  lda(c, SLIMED_WEAPON);
-  ldy(c, SLIMED_ITEM);
+  c->a = SLIMED_WEAPON;
+  c->x = player;
+  c->y = SLIMED_ITEM;
+  set_nz16(c, SLIMED_ITEM);
   push16(w, c, SLIMED_HANDS_RETURN);
   player_hands_swap(w, c);
   ran(k, TS_HANDS_SWAP);
   pull16(w, c);
   ran(k, TS_SLIMED_HANDS);
-  c->pc = POSE_STAND_BEGIN_PC;
+  stop(c, k, POSE_STAND_BEGIN_PC);
+}
+
+// The splash's bank on the record, and its pictures.
+static void splash(Wram* w, PortCpu* c, ThreadStretchWork* k, int block,
+                   uint32_t pc, uint16_t pictures) {
+  wram_w16(w, (uint16_t)(page(w, c, LEAP_DP_RECORD) + LEAP_RECORD_PICTURE_BANK),
+           LEAP_PICTURE_BANK);
+  ran(k, block);
+  stop_a(c, k, pc, pictures);
 }
 
 // `$80:DD79`: down in the water, and the splash asked for.
@@ -4416,36 +4434,26 @@ void leap_splash(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(leap_splash);
   set_page(w, c, LEAP_DP_X, page(w, c, LEAP_DP_AIM_X));
   set_page(w, c, LEAP_DP_Y, page(w, c, LEAP_DP_AIM_Y));
-  c->y = page(w, c, LEAP_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + LEAP_RECORD_PICTURE_BANK), LEAP_PICTURE_BANK);
-  lda(c, LEAP_SPLASH_PICTURES);
-  ran(k, TS_LEAP_SPLASH);
-  c->pc = LEAP_SPLASH_CALL_PC;
+  splash(w, c, k, TS_LEAP_SPLASH, LEAP_SPLASH_CALL_PC, LEAP_SPLASH_PICTURES);
 }
 
 void soak_splash(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(soak_splash);
-  c->y = page(w, c, LEAP_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + LEAP_RECORD_PICTURE_BANK), LEAP_PICTURE_BANK);
-  lda(c, SOAK_SPLASH_PICTURES);
-  ran(k, TS_SOAK_SPLASH);
-  c->pc = SOAK_SPLASH_CALL_PC;
+  splash(w, c, k, TS_SOAK_SPLASH, SOAK_SPLASH_CALL_PC, SOAK_SPLASH_PICTURES);
 }
 
 // The spin's picture for the way it is at, and its sleep.
 static void stagger_picture(Wram* w, const Rom* rom, PortCpu* c,
                             ThreadStretchWork* k) {
-  c->y = page(w, c, STAGGER_DP_RECORD);
-  c->x = page(w, c, STAGGER_DP_WAY);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META),
-           rom_word(rom, STAGGER_SPIN_PICTURES + c->x));
-  lda(c, STAGGER_SPIN_TICKS);
+  wram_w16(w, (uint16_t)(page(w, c, STAGGER_DP_RECORD) + ACTOR_META),
+           rom_word(rom, STAGGER_SPIN_PICTURES + page(w, c, STAGGER_DP_WAY)));
   ran(k, TS_STAGGER_PICTURE);
-  c->pc = STAGGER_SPIN_YIELD_PC;
+  stop_a(c, k, STAGGER_SPIN_YIELD_PC, STAGGER_SPIN_TICKS);
 }
 
-// `$81:9643`.
+// `$81:9643`: its handler, three dazes, a quarter turn back, what it was
+// drawn with kept and cleared, and eight spins.
 void stagger_begin(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   PORT_COVER(stagger_began);
@@ -4468,7 +4476,8 @@ void stagger_begin(Wram* w, const Rom* rom, PortCpu* c,
   stagger_picture(w, rom, c, k);
 }
 
-// `$81:9680`.
+// `$81:9680`: a spin on, or with none left its flags back, dazed, and its
+// pictures.
 void stagger_spin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, STAGGER_DP_WAY,
            (uint16_t)((page(w, c, STAGGER_DP_WAY) + 2) & 0x000eu));
@@ -4482,14 +4491,13 @@ void stagger_spin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     return;
   }
   PORT_COVER(stagger_spun_out);
-  c->y = page(w, c, STAGGER_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), page(w, c, STAGGER_DP_FLAGS));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), STAGGER_COLLIDE_DAZED);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK),
+  const uint16_t record = page(w, c, STAGGER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), page(w, c, STAGGER_DP_FLAGS));
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), STAGGER_COLLIDE_DAZED);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK),
            STAGGER_PICTURE_BANK_DAZED);
-  lda(c, STAGGER_SHOWN_LIST);
   ran(k, TS_STAGGER_SHOWN);
-  c->pc = STAGGER_SHOWN_CALL_PC;
+  stop_a(c, k, STAGGER_SHOWN_CALL_PC, STAGGER_SHOWN_LIST);
 }
 
 // `$81:96A7`.
@@ -4497,12 +4505,11 @@ void stagger_dazed(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, STAGGER_DP_STATE, STAGGER_RESUME);
-  lda(c, STAGGER_DAZE_LIST);
   ran(k, TS_STAGGER_DAZED);
-  c->pc = STAGGER_DAZE_CALL_PC;
+  stop_a(c, k, STAGGER_DAZE_CALL_PC, STAGGER_DAZE_LIST);
 }
 
-// `$81:96B3`.
+// `$81:96B3`: dazed again, or its last pictures.
 void stagger_daze(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t left = (uint16_t)(page(w, c, STAGGER_DP_DAZES) - 1);
@@ -4511,26 +4518,26 @@ void stagger_daze(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   if (!(left & 0x8000u)) {
     PORT_COVER(stagger_dazed_again);
     ran(k, TS_TAKEN);
-    lda(c, STAGGER_DAZE_LIST);
     ran(k, TS_LDA_IMM);
-    c->pc = STAGGER_DAZE_CALL_PC;
+    stop_a(c, k, STAGGER_DAZE_CALL_PC, STAGGER_DAZE_LIST);
     return;
   }
   PORT_COVER(stagger_dazed_last);
-  lda(c, STAGGER_LAST_LIST);
   ran(k, TS_STAGGER_LAST);
-  c->pc = STAGGER_LAST_CALL_PC;
+  stop_a(c, k, STAGGER_LAST_CALL_PC, STAGGER_LAST_LIST);
 }
 
-// `$81:96BE`.
+// `$81:96BE`: its own pictures, id and handler back, and to the setter at
+// `$81:9215`, whose `RTS` goes to whatever called the stagger: the
+// handler's registers go on.
 void stagger_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(stagger_over);
-  c->y = page(w, c, STAGGER_DP_RECORD);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK),
+  const uint16_t record = page(w, c, STAGGER_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK),
            STAGGER_OWN_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), STAGGER_OWN_PICTURE);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), STAGGER_COLLIDE_OWN);
+  wram_w16(w, (uint16_t)(record + ACTOR_META), STAGGER_OWN_PICTURE);
+  wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), STAGGER_COLLIDE_OWN);
   set_page(w, c, STAGGER_DP_4A, STAGGER_DP_4A_VALUE);
   c->a = STAGGER_OWN_HANDLER;
   c->y = STAGGER_BANK;
@@ -4538,28 +4545,29 @@ void stagger_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   ran(k, TS_STAGGER_BACK);
-  c->pc = STAGGER_BACK_PC;
+  stop_with(c, k, STAGGER_BACK_PC, TS_READS_AXY);
 }
 
 // --- a locked door's buzz ----------------------------------------------------
 
-// `$82:DEFB`: one buzzing already, and this one ends. The word is read
-// through the data bank, which shows low WRAM.
+// `$82:DEFB`: one buzzing already, and this one ends, its `RTL` with A that
+// word. The word is read through the data bank, which shows low WRAM.
 void door_buzz(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, wram_r16(w, W_DOOR_BUZZING));
+  const uint16_t buzzing = wram_r16(w, W_DOOR_BUZZING);
   ran(k, TS_DOOR_ASK);
-  if (c->a != 0) {
+  if (buzzing != 0) {
     PORT_COVER(door_buzzing_already);
     ran(k, TS_TAKEN);
-    c->pc = DOOR_END_PC;
+    c->a = buzzing;
+    set_nz16(c, buzzing);
+    stop_return(c, k, DOOR_END_PC);
     return;
   }
   PORT_COVER(door_buzz_begun);
-  wram_w16(w, W_DOOR_BUZZING, (uint16_t)(c->a + 1));
-  lda(c, DOOR_BUZZ_SFX);
+  wram_w16(w, W_DOOR_BUZZING, (uint16_t)(buzzing + 1));
   ran(k, TS_DOOR_BUZZ);
-  c->pc = DOOR_BUZZ_SOUND_PC;
+  stop_a(c, k, DOOR_BUZZ_SOUND_PC, DOOR_BUZZ_SFX);
 }
 
 // `$82:DF1F`.
@@ -4567,17 +4575,17 @@ void door_buzzed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   wram_w16(w, W_DOOR_BUZZING, 0);
   ran(k, TS_DOOR_DONE);
-  c->pc = DOOR_END_PC;
+  stop_return(c, k, DOOR_END_PC);
 }
 
 // --- a slime's start ---------------------------------------------------------
 
-// `$81:CCCF`.
+// `$81:CCCF`: its weight, and `slime_begin`, which asks for a record.
 void slime_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, SLIME_LOAD);
+  const uint16_t load = load_up(w, c, SLIME_LOAD);
   ran(k, TS_SLIME_ENTER);
-  c->pc = SLIME_BEGIN_CALL_PC;
+  stop_nz(c, k, SLIME_BEGIN_CALL_PC, load);
 }
 
 // `$81:CCAC`: its handler, and back from `slime_begin` to the draw.
@@ -4592,7 +4600,7 @@ void slime_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_RTS);
   push16(w, c, SLIME_WAY_RETURN);
   ran(k, TS_JSR);
-  c->pc = SLIME_DRAW_PC;
+  stop(c, k, SLIME_DRAW_PC);
 }
 
 // `$81:C9E8`: the draw in A becomes a way, and the thread's first sleep.
@@ -4601,107 +4609,113 @@ void slime_way(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t way = (uint16_t)((c->a & 0x0003u) * 4 + 2);
   set_page(w, c, SLIME_DP_WAY, way);
   set_c(c, false);  // the `ASL`s' carry
-  lda(c, SLIME_STATE_FIRST);
-  set_page(w, c, SLIME_DP_STATE, c->a);
+  set_page(w, c, SLIME_DP_STATE, SLIME_STATE_FIRST);
   ran(k, TS_SLIME_WAY);
   pull16(w, c);
   ran(k, TS_RTS);
   set_page(w, c, SLIME_DP_22, 0);
-  lda(c, SLIME_YIELD_TICKS);
   ran(k, TS_SLIME_FIRST);
-  c->pc = SLIME_FIRST_YIELD_PC;
+  stop_a(c, k, SLIME_FIRST_YIELD_PC, SLIME_YIELD_TICKS);
 }
 
-// `$82:DE08`: a frame of the two words stepping. The table is in bank $7E.
+// `$82:DE08`: a frame of the two words stepping, and a `WAI`; at the last,
+// its words shown, `$80:C219`, which reads A and X. The table is in bank
+// $7E. The compare's flags are left.
 void bystander_step(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   wram_w16(w, W_BYSTANDER_GROWS,
            (uint16_t)(wram_r16(w, W_BYSTANDER_GROWS) + 2));
-  c->a = (uint16_t)(wram_r16(w, W_BYSTANDER_SHRINKS) - 1);
-  wram_w16(w, W_BYSTANDER_SHRINKS, c->a);
-  cmp16(c, c->a, BYSTANDER_SHRUNK);
+  const uint16_t shrinks = (uint16_t)(wram_r16(w, W_BYSTANDER_SHRINKS) - 1);
+  wram_w16(w, W_BYSTANDER_SHRINKS, shrinks);
+  cmp16(c, shrinks, BYSTANDER_SHRUNK);
   ran(k, TS_BYSTANDER_STEP);
-  if (c->a != BYSTANDER_SHRUNK) {
+  if (shrinks != BYSTANDER_SHRUNK) {
     PORT_COVER(bystander_stepped);
     ran(k, TS_TAKEN);
-    c->pc = BYSTANDER_WAIT_PC;
+    stop(c, k, BYSTANDER_WAIT_PC);
     return;
   }
   PORT_COVER(bystander_stepped_last);
-  c->x = asl16(c, page(w, c, BYSTANDER_DP_KIND));
-  c->x = rom_word(rom, BYSTANDER_WORDS + c->x);
-  lda(c, BYSTANDER_WORDS_BANK);
+  const uint16_t at = asl16(c, page(w, c, BYSTANDER_DP_KIND));
   ran(k, TS_BYSTANDER_SAY);
-  c->pc = BYSTANDER_SAY_PC;
+  c->x = rom_word(rom, BYSTANDER_WORDS + at);
+  c->a = BYSTANDER_WORDS_BANK;
+  set_nz16(c, BYSTANDER_WORDS_BANK);
+  stop_with(c, k, BYSTANDER_SAY_PC, TS_READS_A | TS_READS_X);
 }
 
-// `$82:DDA7`, with a player in the box.
+// `$82:DDA7`, with a player in the box: too soon after the last time, its
+// `RTS` with A how long; otherwise the time kept, the players' flags
+// cleared, and a sleep.
 void bystander_meets(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   // `LDA $7E6DB0 : SEC : SBC $0020 : BPL : EOR #$FFFF : INC`.
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_BYSTANDER_MET_AT), wram_r16(w, W_FRAME_COUNT)));
+  uint16_t since =
+      sbc16(c, wram_r16(w, W_BYSTANDER_MET_AT), wram_r16(w, W_FRAME_COUNT));
   ran(k, TS_BYSTANDER_MEETS);
-  if (c->a & 0x8000u) {
-    lda(c, (uint16_t)((c->a ^ 0xffffu) + 1));
+  if (since & 0x8000u) {
+    since = (uint16_t)((since ^ 0xffffu) + 1);
     ran(k, TS_BYSTANDER_NEGATED);
   } else {
     ran(k, TS_TAKEN);
   }
-  cmp16(c, c->a, BYSTANDER_MEET_GAP);
+  cmp16(c, since, BYSTANDER_MEET_GAP);
   ran(k, TS_BYSTANDER_GAP);
-  if (c->a < BYSTANDER_MEET_GAP) {
+  if (since < BYSTANDER_MEET_GAP) {
     PORT_COVER(bystander_too_soon);
-    c->pc = BYSTANDER_TOO_SOON_PC;
+    c->a = since;
+    stop_return(c, k, BYSTANDER_TOO_SOON_PC);
     return;
   }
   PORT_COVER(bystander_meets);
   ran(k, TS_TAKEN);
-  lda(c, wram_r16(w, W_FRAME_COUNT));
-  wram_w16(w, W_BYSTANDER_MET_AT, c->a);
+  wram_w16(w, W_BYSTANDER_MET_AT, wram_r16(w, W_FRAME_COUNT));
   wram_w16(w, W_PLAYER_FLAG, 0);
   wram_w16(w, W_PLAYER_FLAG + 2, 0);
-  lda(c, BYSTANDER_MEETS_TICKS);
   ran(k, TS_BYSTANDER_KEPT);
-  c->pc = BYSTANDER_MEETS_SLEEP_PC;
+  stop_a(c, k, BYSTANDER_MEETS_SLEEP_PC, BYSTANDER_MEETS_TICKS);
 }
 
-// `$82:DDCF` and `$82:DDD6`: each player's side of the panel.
+// `$82:DDCF` and `$82:DDD6`: each player's side of the panel, whose `BNE`
+// reads only the Z of the `LDX`.
 void bystander_hushed(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  ldx(c, 0x0000);
   ran(k, TS_BYSTANDER_LDX);
-  c->pc = BYSTANDER_HUSH_CALL_PC;
+  stop_nz(c, k, BYSTANDER_HUSH_CALL_PC, 0x0000);
 }
 
 void bystander_hushed_2(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  ldx(c, 0x0002);
   ran(k, TS_BYSTANDER_LDX);
-  c->pc = BYSTANDER_HUSH_2_CALL_PC;
+  stop_nz(c, k, BYSTANDER_HUSH_2_CALL_PC, 0x0002);
 }
 
-// `$82:DE31`: the pads kept, and the other of its two pictures.
+// `$82:DE31`: the pads kept, and the other of its two pictures. Then
+// `$80:BD1F`, with A the picture, X the record and Y the offset.
 static void bystander_flips(Wram* w, const Rom* rom, PortCpu* c,
                             ThreadStretchWork* k) {
-  lda(c, wram_r16(w, W_JOY_RAW));
-  set_page(w, c, BYSTANDER_DP_PADS, c->a);
-  lda(c, wram_r16(w, W_JOY_RAW + 2));
-  set_page(w, c, BYSTANDER_DP_PADS + 2, c->a);
-  lda(c, page(w, c, BYSTANDER_DP_FLIP) ^ 0x0001u);
-  set_page(w, c, BYSTANDER_DP_FLIP, c->a);
-  ldy(c, asl16(c, c->a));
-  ldx(c, page(w, c, BYSTANDER_DP_SLOT));
-  lda(c, bus_r16(w, rom, (uint32_t)c->db << 16 |
-                             (uint16_t)(page(w, c, BYSTANDER_DP_PICTURE) + c->y)));
-  wram_w16(w, (uint16_t)(c->x + ACTOR_META), c->a);
+  set_page(w, c, BYSTANDER_DP_PADS, wram_r16(w, W_JOY_RAW));
+  set_page(w, c, BYSTANDER_DP_PADS + 2, wram_r16(w, W_JOY_RAW + 2));
+  const uint16_t flip = page(w, c, BYSTANDER_DP_FLIP) ^ 0x0001u;
+  set_page(w, c, BYSTANDER_DP_FLIP, flip);
+  const uint16_t at = asl16(c, flip);
+  const uint16_t record = page(w, c, BYSTANDER_DP_SLOT);
+  const uint16_t picture = bus_r16(
+      w, rom, (uint32_t)c->db << 16 |
+                  (uint16_t)(page(w, c, BYSTANDER_DP_PICTURE) + at));
+  wram_w16(w, (uint16_t)(record + ACTOR_META), picture);
   ran(k, TS_BYSTANDER_FLIP);
-  c->pc = BYSTANDER_FLIP_CALL_PC;
+  c->y = at;
+  c->x = record;
+  c->a = picture;
+  set_nz16(c, picture);
+  stop_with(c, k, BYSTANDER_FLIP_CALL_PC, TS_READS_AXY);
 }
 
 // `$82:DE2F`, its words up: the first picture of the two next.
@@ -4712,38 +4726,38 @@ void bystander_said(Wram* w, const Rom* rom, PortCpu* c,
   bystander_flips(w, rom, c, k);
 }
 
-// `$82:DEF7`, after a `WAI`: one frame fewer.
+// `$82:DEF7`, after a `WAI`: one frame fewer, and another `WAI`, which
+// counts A down; or the `RTL`.
 void wait_frames(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, (uint16_t)(c->a - 1));
+  const uint16_t left = (uint16_t)(c->a - 1);
   ran(k, TS_WAIT_FRAMES);
-  if (c->a != 0) {
+  if (left != 0) {
     PORT_COVER(wait_frames_more);
     ran(k, TS_TAKEN);
-    c->pc = WAIT_FRAMES_WAI_PC;
+    stop_a(c, k, WAIT_FRAMES_WAI_PC, left);
     return;
   }
   PORT_COVER(wait_frames_done);
-  c->pc = WAIT_FRAMES_RTL_PC;
+  c->a = left;
+  set_nz16(c, left);
+  stop_return(c, k, WAIT_FRAMES_RTL_PC);
 }
 
 // `$82:DE56`, ten frames on: neither pad changed, and the pictures go on;
-// or one did, and its first picture is put back.
+// or one did, and its first picture is put back, and `$80:C2F7` with A the
+// picture, X nought and Y the record.
 void bystander_looked(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   const uint16_t first = wram_r16(w, W_JOY_RAW);
-  lda(c, first);
   cmp16(c, first, page(w, c, BYSTANDER_DP_PADS));
   ran(k, TS_BYSTANDER_LOOKED);
-  bool same = first == page(w, c, BYSTANDER_DP_PADS);
-  if (same) {
+  if (first == page(w, c, BYSTANDER_DP_PADS)) {
     const uint16_t second = wram_r16(w, W_JOY_RAW + 2);
-    lda(c, second);
     cmp16(c, second, page(w, c, BYSTANDER_DP_PADS + 2));
     ran(k, TS_BYSTANDER_LOOKED_B);
-    same = second == page(w, c, BYSTANDER_DP_PADS + 2);
-    if (same) {
+    if (second == page(w, c, BYSTANDER_DP_PADS + 2)) {
       PORT_COVER(bystander_watched);
       ran(k, TS_TAKEN);
       bystander_flips(w, rom, c, k);
@@ -4753,80 +4767,81 @@ void bystander_looked(Wram* w, const Rom* rom, PortCpu* c,
     ran(k, TS_TAKEN);
   }
   PORT_COVER(bystander_left_be);
-  ldy(c, page(w, c, BYSTANDER_DP_SLOT));
-  ldx(c, 0x0000);
-  lda(c, bus_r16(w, rom, (uint32_t)c->db << 16 |
-                             page(w, c, BYSTANDER_DP_PICTURE)));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
+  const uint16_t record = page(w, c, BYSTANDER_DP_SLOT);
+  const uint16_t picture =
+      bus_r16(w, rom, (uint32_t)c->db << 16 | page(w, c, BYSTANDER_DP_PICTURE));
+  wram_w16(w, (uint16_t)(record + ACTOR_META), picture);
   ran(k, TS_BYSTANDER_DONE);
-  c->pc = BYSTANDER_DONE_CALL_PC;
+  c->y = record;
+  c->x = 0;
+  c->a = picture;
+  set_nz16(c, picture);
+  stop_with(c, k, BYSTANDER_DONE_CALL_PC, TS_READS_AXY);
 }
 
 // `$82:DD64`, back from what it showed: five ticks, or its end.
 void bystander_back(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, BYSTANDER_DP_END));
+  const uint16_t end = page(w, c, BYSTANDER_DP_END);
   ran(k, TS_BYSTANDER_BACK);
-  if (c->a == 0) {
+  if (end == 0) {
     PORT_COVER(bystander_back_slept);
     ran(k, TS_TAKEN);
-    lda(c, BYSTANDER_YIELD_TICKS);
     ran(k, TS_LDA_IMM);
-    c->pc = BYSTANDER_YIELD_PC;
+    stop_a(c, k, BYSTANDER_YIELD_PC, BYSTANDER_YIELD_TICKS);
     return;
   }
   PORT_COVER(bystander_back_ended);
-  lda(c, page(w, c, BYSTANDER_DP_SLOT));
   ran(k, TS_BYSTANDER_END);
-  c->pc = BYSTANDER_END_PC;
+  stop_a(c, k, BYSTANDER_END_PC, page(w, c, BYSTANDER_DP_SLOT));
 }
 
 // --- the vampire's states that sleep -----------------------------------------
 
-// The loop, from a state's `RTS`: the sleep, or with `$2E` set its end.
+// The loop, from a state's `RTS`: the sleep, or with `$2E` set its end,
+// which loads what it uses.
 static void vampire_return(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   pull16(w, c);
-  lda(c, page(w, c, VAMPIRE_DP_ENDED));
+  const uint16_t ended = page(w, c, VAMPIRE_DP_ENDED);
   ran(k, TS_VAMPIRE_TAIL);
-  if (c->a != 0) {
+  if (ended != 0) {
     PORT_COVER(vampire_loop_ended);
-    c->pc = VAMPIRE_FRAME_ENDED_PC;
+    stop_nz(c, k, VAMPIRE_FRAME_ENDED_PC, ended);
     return;
   }
   PORT_COVER(vampire_loop_slept);
   ran(k, TS_TAKEN);
-  lda(c, page(w, c, VAMPIRE_DP_SLEEP));
   ran(k, TS_VAMPIRE_SLEEP);
-  c->pc = VAMPIRE_FRAME_SLEEP_PC;
+  stop_a(c, k, VAMPIRE_FRAME_SLEEP_PC, page(w, c, VAMPIRE_DP_SLEEP));
 }
 
 // `$82:EB5E` and `$82:EB74`: the next state.
 static void vampire_set(Wram* w, PortCpu* c, uint16_t state,
-                       ThreadStretchWork* k) {
-  lda(c, state);
-  set_page(w, c, VAMPIRE_DP_STATE, c->a);
+                        ThreadStretchWork* k) {
+  set_page(w, c, VAMPIRE_DP_STATE, state);
   ran(k, TS_VAMPIRE_SET);
 }
 
 // Its record drawn, `LDY $08 : LDA $0000,Y : ORA #$8000 : STA $0000,Y`.
 static void vampire_show(Wram* w, PortCpu* c) {
-  ldy(c, page(w, c, VAMPIRE_DP_RECORD));
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) | ACTOR_DRAW));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), c->a);
+  const uint16_t record = page(w, c, VAMPIRE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
+                      ACTOR_DRAW));
 }
 
 // `$82:EA35`: landed from the swoop. Sound `$27`, where the sample set is
-// the one with it, and the pictures of landing.
+// the one with it, and the pictures of landing. The compare's carry is
+// left.
 void vampire_land(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, wram_r16(w, W_APU_SOUNDS));
-  cmp16(c, c->a, VAMPIRE_LAND_SOUNDS);
+  const uint16_t samples = wram_r16(w, W_APU_SOUNDS);
+  cmp16(c, samples, VAMPIRE_LAND_SOUNDS);
   ran(k, TS_VAMPIRE_LAND_ASK);
-  if (c->a == VAMPIRE_LAND_SOUNDS) {
+  if (samples == VAMPIRE_LAND_SOUNDS) {
     PORT_COVER(vampire_land_heard);
-    lda(c, VAMPIRE_LAND_SFX);
     ran(k, TS_VAMPIRE_LAND_SOUND);
-    c->pc = VAMPIRE_LAND_SFX_CALL_PC;
+    stop_a(c, k, VAMPIRE_LAND_SFX_CALL_PC, VAMPIRE_LAND_SFX);
     return;
   }
   PORT_COVER(vampire_land_unheard);
@@ -4836,32 +4851,31 @@ void vampire_land(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:EA44`.
 void vampire_land_sounded(Wram* w, const Rom* rom, PortCpu* c,
-                         ThreadStretchWork* k) {
+                          ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, VAMPIRE_LAND_PICTURES);
   ran(k, TS_VAMPIRE_LAND_PICTURES);
-  c->pc = VAMPIRE_LAND_PICTURES_CALL_PC;
+  stop_a(c, k, VAMPIRE_LAND_PICTURES_CALL_PC, VAMPIRE_LAND_PICTURES);
 }
 
 // `$82:EA4B`: its health, and things that touch it told to its handler
-// again. Then a draw.
+// again. Then a draw, which reads only the carry.
 void vampire_landed(Wram* w, const Rom* rom, PortCpu* c,
-                   ThreadStretchWork* k) {
+                    ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, VAMPIRE_DP_HURT, VAMPIRE_LANDED_HEALTH);
-  lda(c, VAMPIRE_HANDLER);
-  ldy(c, VAMPIRE_HANDLER_BANK);
   ran(k, TS_VAMPIRE_LANDED);
+  c->a = VAMPIRE_HANDLER;
+  c->y = VAMPIRE_HANDLER_BANK;
+  set_nz16(c, VAMPIRE_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
-  c->pc = VAMPIRE_LAND_DRAW_PC;
+  stop(c, k, VAMPIRE_LAND_DRAW_PC);
 }
 
 // `$82:EDFD`: it fires, drawn, from the next frame.
 static void vampire_go_fire(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, VAMPIRE_STATE_FIRE);
-  set_page(w, c, VAMPIRE_DP_STATE, c->a);
+  set_page(w, c, VAMPIRE_DP_STATE, VAMPIRE_STATE_FIRE);
   vampire_show(w, c);
   ran(k, TS_VAMPIRE_GO_FIRE);
   vampire_return(w, c, k);
@@ -4869,10 +4883,9 @@ static void vampire_go_fire(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:EA5E`: the draw says whether it hides or darts after firing.
 void vampire_land_way(Wram* w, const Rom* rom, PortCpu* c,
-                     ThreadStretchWork* k) {
+                      ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(c->a & VAMPIRE_AFTER_DART));
-  set_page(w, c, VAMPIRE_DP_AFTER, c->a);
+  set_page(w, c, VAMPIRE_DP_AFTER, (uint16_t)(c->a & VAMPIRE_AFTER_DART));
   ran(k, TS_VAMPIRE_LAND_WAY);
   vampire_go_fire(w, c, k);
 }
@@ -4882,14 +4895,12 @@ static void vampire_spawn(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, VAMPIRE_DP_SPAWN_X, page(w, c, VAMPIRE_DP_X));
   set_page(w, c, VAMPIRE_DP_SPAWN_Y, page(w, c, VAMPIRE_DP_Y));
   set_page(w, c, VAMPIRE_DP_SPAWN_WAY, page(w, c, VAMPIRE_DP_TRACKER_WAY));
-  lda(c, VAMPIRE_TRACKER_THREAD);
-  ldy(c, VAMPIRE_BANK);
   ran(k, TS_VAMPIRE_SPAWN);
-  c->pc = VAMPIRE_SPAWN_CALL_PC;
+  stop_ay(c, k, VAMPIRE_SPAWN_CALL_PC, VAMPIRE_TRACKER_THREAD, VAMPIRE_BANK);
 }
 
 // `$82:EE1B`: its firing pictures played, as many trackers as its strength
-// leaves room for, the first the way it faces.
+// leaves room for, the first the way it faces. The last `LSR` leaves C.
 void vampire_fired(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_c(c, true);
@@ -4898,8 +4909,7 @@ void vampire_fired(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     set_c(c, (n & 1) != 0);
     n = (uint16_t)(n >> 1);
   }
-  lda(c, (uint16_t)(n + 1));
-  set_page(w, c, VAMPIRE_DP_TRACKERS, c->a);
+  set_page(w, c, VAMPIRE_DP_TRACKERS, (uint16_t)(n + 1));
   ran(k, TS_VAMPIRE_FIRED);
   vampire_spawn(w, c, k);
 }
@@ -4907,42 +4917,37 @@ void vampire_fired(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 // `$82:EE3F`: three ticks' sleep before the next, or after the last its
 // last pictures.
 void vampire_spawned(Wram* w, const Rom* rom, PortCpu* c,
-                    ThreadStretchWork* k) {
+                     ThreadStretchWork* k) {
   const uint16_t left = (uint16_t)(page(w, c, VAMPIRE_DP_TRACKERS) - 1);
   set_page(w, c, VAMPIRE_DP_TRACKERS, left);
-  set_nz16(c, left);
   ran(k, TS_VAMPIRE_SPAWNED);
   if (left != 0) {
     PORT_COVER(vampire_spawns_more);
-    lda(c, VAMPIRE_SPAWN_TICKS);
     ran(k, TS_VAMPIRE_PAUSE);
-    c->pc = VAMPIRE_SPAWN_SLEEP_PC;
+    stop_a(c, k, VAMPIRE_SPAWN_SLEEP_PC, VAMPIRE_SPAWN_TICKS);
     return;
   }
   PORT_COVER(vampire_spawned_all);
   ran(k, TS_TAKEN);
-  c->x = asl16(c, page(w, c, VAMPIRE_DP_WAY));
-  lda(c, rom_word(rom, VAMPIRE_FIRED_PICTURES + c->x));
+  const uint16_t at = asl16(c, page(w, c, VAMPIRE_DP_WAY));
   ran(k, TS_VAMPIRE_LAST);
-  c->pc = VAMPIRE_FIRED_CALL_PC;
+  stop_a(c, k, VAMPIRE_FIRED_CALL_PC, rom_word(rom, VAMPIRE_FIRED_PICTURES + at));
 }
 
 // `$82:EE4A`: the next tracker a way round from the last, and from the
 // first way to the eighth.
 void vampire_spawn_again(Wram* w, const Rom* rom, PortCpu* c,
-                        ThreadStretchWork* k) {
+                         ThreadStretchWork* k) {
   (void)rom;
   const uint16_t way = (uint16_t)(page(w, c, VAMPIRE_DP_TRACKER_WAY) - 2);
   set_page(w, c, VAMPIRE_DP_TRACKER_WAY, way);
-  set_nz16(c, way);
   ran(k, TS_VAMPIRE_AGAIN);
   if (way != 0) {
     PORT_COVER(vampire_way_on);
     ran(k, TS_TAKEN);
   } else {
     PORT_COVER(vampire_way_wrapped);
-    lda(c, (VAMPIRE_WAYS - 1) * 2);
-    set_page(w, c, VAMPIRE_DP_TRACKER_WAY, c->a);
+    set_page(w, c, VAMPIRE_DP_TRACKER_WAY, (VAMPIRE_WAYS - 1) * 2);
     ran(k, TS_VAMPIRE_WRAP);
   }
   vampire_spawn(w, c, k);
@@ -4951,9 +4956,9 @@ void vampire_spawn_again(Wram* w, const Rom* rom, PortCpu* c,
 // `$82:EE62`: after firing, by `$36`, through `$82:E7AF`.
 void vampire_next(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  ldx(c, page(w, c, VAMPIRE_DP_AFTER));
+  const uint16_t after = page(w, c, VAMPIRE_DP_AFTER);
   ran(k, TS_VAMPIRE_NEXT);
-  switch (c->x) {
+  switch (after) {
     case VAMPIRE_AFTER_HIDE:
       PORT_COVER(vampire_next_hides);
       vampire_set(w, c, VAMPIRE_STATE_WATCH_B, k);
@@ -4964,8 +4969,7 @@ void vampire_next(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
       break;
     default:
       PORT_COVER(vampire_next_darts);
-      lda(c, VAMPIRE_STATE_HOLD);
-      set_page(w, c, VAMPIRE_DP_STATE, c->a);
+      set_page(w, c, VAMPIRE_DP_STATE, VAMPIRE_STATE_HOLD);
       vampire_show(w, c);
       ran(k, TS_VAMPIRE_SET_HOLD);
       break;
@@ -4976,19 +4980,19 @@ void vampire_next(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 // `$82:EBA3`: its going played, it is not drawn, its record is put at the
 // corner of the level, and it keeps where whoever it watched was.
 void vampire_hidden(Wram* w, const Rom* rom, PortCpu* c,
-                   ThreadStretchWork* k) {
+                    ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, VAMPIRE_DP_RECORD));
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) & ~ACTOR_DRAW));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS), c->a);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), VAMPIRE_PICTURE_BANK);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_X), 0);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_Y), 0);
-  ldx(c, page(w, c, VAMPIRE_DP_TARGET));
-  set_page(w, c, VAMPIRE_DP_AHEAD_X, wram_r16(w, (uint16_t)(c->x + ACTOR_X)));
-  set_page(w, c, VAMPIRE_DP_AHEAD_Y, wram_r16(w, (uint16_t)(c->x + ACTOR_Y)));
-  lda(c, VAMPIRE_STATE_PLACE);
-  set_page(w, c, VAMPIRE_DP_STATE, c->a);
+  const uint16_t record = page(w, c, VAMPIRE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) &
+                      ~ACTOR_DRAW));
+  wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), VAMPIRE_PICTURE_BANK);
+  wram_w16(w, (uint16_t)(record + ACTOR_X), 0);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), 0);
+  const uint16_t target = page(w, c, VAMPIRE_DP_TARGET);
+  set_page(w, c, VAMPIRE_DP_AHEAD_X, wram_r16(w, (uint16_t)(target + ACTOR_X)));
+  set_page(w, c, VAMPIRE_DP_AHEAD_Y, wram_r16(w, (uint16_t)(target + ACTOR_Y)));
+  set_page(w, c, VAMPIRE_DP_STATE, VAMPIRE_STATE_PLACE);
   ran(k, TS_VAMPIRE_HIDDEN);
   vampire_return(w, c, k);
 }
@@ -4997,11 +5001,12 @@ void vampire_hidden(Wram* w, const Rom* rom, PortCpu* c,
 // It watches.
 void vampire_back(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, VAMPIRE_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_COLLIDE_ID), VAMPIRE_COLLIDE_ID);
-  lda(c, VAMPIRE_HANDLER);
-  ldy(c, VAMPIRE_HANDLER_BANK);
+  wram_w16(w, (uint16_t)(page(w, c, VAMPIRE_DP_RECORD) + ACTOR_COLLIDE_ID),
+           VAMPIRE_COLLIDE_ID);
   ran(k, TS_VAMPIRE_BACK);
+  c->a = VAMPIRE_HANDLER;
+  c->y = VAMPIRE_HANDLER_BANK;
+  set_nz16(c, VAMPIRE_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
   ran(k, TS_VAMPIRE_BACK_ON);
@@ -5015,18 +5020,17 @@ void vampire_back(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void vampire_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(vampire_entered);
-  lda(c, page(w, c, VAMPIRE_DP_GONE));
   ran(k, TS_LDA_DP);
-  c->pc = VAMPIRE_GONE_CALL_PC;
+  stop_a(c, k, VAMPIRE_GONE_CALL_PC, page(w, c, VAMPIRE_DP_GONE));
 }
 
 // `$82:EF3C`: its weight, and `JSR $EF8B` to its record.
 void vampire_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, VAMPIRE_LOAD);
+  const uint16_t load = load_up(w, c, VAMPIRE_LOAD);
   push16(w, c, VAMPIRE_MADE_RETURN);
   ran(k, TS_VAMPIRE_LOAD);
-  c->pc = VAMPIRE_ALLOC_PC;
+  stop_nz(c, k, VAMPIRE_ALLOC_PC, load);
 }
 
 // `$82:E827`, then the `RTS` of the start's `JSR` and the first sleep: it
@@ -5037,33 +5041,32 @@ static void vampire_started(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, VAMPIRE_DP_FRAMES, VAMPIRE_FLAP_FRAMES);
   set_page(w, c, VAMPIRE_DP_PICTURE,
            (uint16_t)(page(w, c, VAMPIRE_DP_PICTURE) & 0x0001u));
-  ldy(c, page(w, c, VAMPIRE_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_FLAGS),
-           (uint16_t)(wram_r16(w, (uint16_t)(c->y + ACTOR_FLAGS)) |
+  const uint16_t record = page(w, c, VAMPIRE_DP_RECORD);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
                       ACTOR_PRIORITY_TOP));
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_VAMPIRE_RESET);
+  // No handler: `LDA #$0000 : TAY`.
+  c->a = 0;
+  c->y = 0;
+  set_nz16(c, 0);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
-  lda(c, page(w, c, VAMPIRE_DP_STRENGTH));
   ran(k, TS_VAMPIRE_ALIVE);
   ran(k, TS_TAKEN);
   pull16(w, c);
   ran(k, TS_RTS);
-  lda(c, page(w, c, VAMPIRE_DP_SLEEP));
   ran(k, TS_VAMPIRE_SLEEP);
-  c->pc = VAMPIRE_FRAME_SLEEP_PC;
+  stop_a(c, k, VAMPIRE_FRAME_SLEEP_PC, page(w, c, VAMPIRE_DP_SLEEP));
 }
 
 // `$82:EF8F`: its record, at the place it was begun at, with its picture
 // and its id, drawn; its first turn and its strength; and with the sample
-// set that has it, its sound.
+// set that has it, its sound. The compare's carry is left.
 void vampire_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t record = c->a;
   set_page(w, c, VAMPIRE_DP_RECORD, record);
-  ldy(c, record);
   const uint16_t x = page(w, c, VAMPIRE_DP_SPAWN_X);
   set_page(w, c, VAMPIRE_DP_X, x);
   wram_w16(w, (uint16_t)(record + ACTOR_X), x);
@@ -5085,14 +5088,13 @@ void vampire_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, VAMPIRE_DP_HIT_ID, 0);
   set_page(w, c, VAMPIRE_DP_FREEZE_HITS, 0);
   set_page(w, c, VAMPIRE_DP_AFTER, 0);
-  lda(c, wram_r16(w, W_APU_SOUNDS));
-  cmp16(c, c->a, VAMPIRE_LAND_SOUNDS);
+  const uint16_t samples = wram_r16(w, W_APU_SOUNDS);
+  cmp16(c, samples, VAMPIRE_LAND_SOUNDS);
   ran(k, TS_VAMPIRE_MADE);
-  if (c->a == VAMPIRE_LAND_SOUNDS) {
+  if (samples == VAMPIRE_LAND_SOUNDS) {
     PORT_COVER(vampire_start_heard);
-    lda(c, VAMPIRE_START_SFX);
     ran(k, TS_LDA_IMM);
-    c->pc = VAMPIRE_START_SFX_CALL_PC;
+    stop_a(c, k, VAMPIRE_START_SFX_CALL_PC, VAMPIRE_START_SFX);
     return;
   }
   PORT_COVER(vampire_start_unheard);
@@ -5102,7 +5104,7 @@ void vampire_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:EFED`: `JMP $E827`.
 void vampire_sounded(Wram* w, const Rom* rom, PortCpu* c,
-                    ThreadStretchWork* k) {
+                     ThreadStretchWork* k) {
   (void)rom;
   ran(k, TS_VAMPIRE_START);
   vampire_started(w, c, k);
@@ -5110,35 +5112,31 @@ void vampire_sounded(Wram* w, const Rom* rom, PortCpu* c,
 
 // --- a creature bubbled ------------------------------------------------------
 
+// What it was keeps on the stack: its handler, a byte of bank and a word,
+// and its picture, bank and id. Then the bubble's look, and its handler.
 void bubbled(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(bubbled);
   const uint16_t record = page(w, c, WEED_DP_RECORD);
-  c->y = record;
-  c->x = wram_r16(w, W_SCHED_CUR_TASK);
+  const uint16_t thread = wram_r16(w, W_SCHED_CUR_TASK);
   // `SEP #$20 : PHA : REP #$20`: the bank a byte.
-  lda(c, wram_r16(w, (uint16_t)(W_THREAD_HANDLER_BANK + c->x)));
-  push8(w, c, (uint8_t)c->a);
-  lda(c, wram_r16(w, (uint16_t)(W_THREAD_HANDLER + c->x)));
-  push16(w, c, c->a);
+  push8(w, c, (uint8_t)wram_r16(w, (uint16_t)(W_THREAD_HANDLER_BANK + thread)));
+  push16(w, c, wram_r16(w, (uint16_t)(W_THREAD_HANDLER + thread)));
   push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_META)));
   push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_META_BANK)));
   push16(w, c, wram_r16(w, (uint16_t)(record + ACTOR_COLLIDE_ID)));
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), BUBBLED_COLLIDE_ID);
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), BUBBLED_PICTURE_BANK);
-  c->a = BUBBLED_HANDLER;
-  c->y = BUBBLED_BANK;
-  set_nz16(c, c->y);
   ran(k, TS_BUBBLED);
-  c->pc = BUBBLED_HANDLER_CALL_PC;
+  stop_ay(c, k, BUBBLED_HANDLER_CALL_PC, BUBBLED_HANDLER, BUBBLED_BANK);
 }
 
-// The handler's bank comes back a byte, into an 8-bit Y.
+// Its id, bank and picture back, and its handler by `JML`: the handler's
+// bank comes back a byte, into an 8-bit Y.
 void bubble_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(bubble_over);
   const uint16_t record = page(w, c, WEED_DP_RECORD);
-  c->y = record;
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), pull16(w, c));
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), pull16(w, c));
   wram_w16(w, (uint16_t)(record + ACTOR_META), pull16(w, c));
@@ -5146,7 +5144,7 @@ void bubble_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   c->y = pull8(w, c);
   set_nz8(c, (uint8_t)c->y);
   ran(k, TS_BUBBLE_OVER);
-  c->pc = BUBBLE_OVER_JML_PC;
+  stop_with(c, k, BUBBLE_OVER_JML_PC, TS_READS_A | TS_READS_Y);
 }
 
 // --- the starts of records 36's and 48's things -------------------------------
@@ -5156,10 +5154,10 @@ void breakable_enter(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(breakable_entered);
-  load_up(w, c, BREAKABLE_LOAD);
+  const uint16_t load = load_up(w, c, BREAKABLE_LOAD);
   push16(w, c, BREAKABLE_MADE_RETURN);
   ran(k, TS_BREAKABLE_ENTER);
-  c->pc = BREAKABLE_ALLOC_PC;
+  stop_nz(c, k, BREAKABLE_ALLOC_PC, load);
 }
 
 // `$82:F2F0`: its record, where it was begun, drawn and touchable, its first
@@ -5170,7 +5168,6 @@ void breakable_made(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   const uint16_t record = c->a;
   set_page(w, c, HITS_WAIT_DP_RECORD, record);
-  c->x = record;
   const uint16_t x = page(w, c, 0x00);
   wram_w16(w, (uint16_t)(record + ACTOR_X), x);
   set_page(w, c, BREAKABLE_DP_X, x);
@@ -5191,11 +5188,8 @@ void breakable_made(Wram* w, const Rom* rom, PortCpu* c,
   ran(k, TS_BREAKABLE_MADE);
   pull16(w, c);
   set_page(w, c, HITS_WAIT_DP_HITS, BREAKABLE_HITS);
-  c->a = BREAKABLE_HANDLER;
-  c->y = BREAKABLE_BANK;
-  set_nz16(c, c->y);
   ran(k, TS_BREAKABLE_HANDLER);
-  c->pc = BREAKABLE_HANDLER_CALL_PC;
+  stop_ay(c, k, BREAKABLE_HANDLER_CALL_PC, BREAKABLE_HANDLER, BREAKABLE_BANK);
 }
 
 // `$82:F2CA`: taken away or broken, its weight given back, and its record
@@ -5204,23 +5198,19 @@ void breakable_gone(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(breakable_ended);
-  set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), BREAKABLE_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
-  lda(c, page(w, c, HITS_WAIT_DP_RECORD));
-  ran(k, TS_BREAKABLE_ENDED);
-  c->pc = BREAKABLE_FREE_PC;
+  weight_back(w, c, k, BREAKABLE_LOAD, HITS_WAIT_DP_RECORD,
+              TS_BREAKABLE_ENDED, BREAKABLE_FREE_PC);
 }
 
 // `$82:F2C2`: broken. A place in the level's list is marked gone; with
 // none, straight to its end.
 void breakable_broken(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
-  lda(c, page(w, c, BREAKABLE_DP_MARK));
+  const uint16_t mark = page(w, c, BREAKABLE_DP_MARK);
   ran(k, TS_BREAKABLE_BROKEN);
-  if (c->a != 0) {
+  if (mark != 0) {
     PORT_COVER(breakable_marked);
-    c->pc = BREAKABLE_MARK_CALL_PC;
+    stop_a(c, k, BREAKABLE_MARK_CALL_PC, mark);
     return;
   }
   PORT_COVER(breakable_unmarked);
@@ -5233,11 +5223,10 @@ void frankenstein_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* 
   (void)rom;
   PORT_COVER(frankenstein_entered);
   load_up(w, c, FRANKENSTEIN_LOAD);
-  lda(c, FRANKENSTEIN_COUNT);
-  set_page(w, c, FRANKENSTEIN_WAIT_DP_LEFT, c->a);
+  set_page(w, c, FRANKENSTEIN_WAIT_DP_LEFT, FRANKENSTEIN_COUNT);
   push16(w, c, FRANKENSTEIN_BEGUN_RETURN);
   ran(k, TS_FRANKENSTEIN_ENTER);
-  c->pc = FRANKENSTEIN_BEGIN_CALL_PC;
+  stop_nz(c, k, FRANKENSTEIN_BEGIN_CALL_PC, FRANKENSTEIN_COUNT);
 }
 
 // `$81:A414`: its record's picture, drawn over everything and touchable, its
@@ -5275,11 +5264,9 @@ void frankenstein_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* 
   ran(k, TS_FRANKENSTEIN_CLEARS);
   ran(k, TS_RTS);
   pull16(w, c);
-  c->a = FRANKENSTEIN_HANDLER;
-  c->y = FRANKENSTEIN_BANK;
-  set_nz16(c, c->y);
   ran(k, TS_FRANKENSTEIN_HANDLER);
-  c->pc = FRANKENSTEIN_HANDLER_CALL_PC;
+  stop_ay(c, k, FRANKENSTEIN_HANDLER_CALL_PC, FRANKENSTEIN_HANDLER,
+          FRANKENSTEIN_BANK);
 }
 
 // --- the decoy's start ---------------------------------------------------------
@@ -5288,10 +5275,10 @@ void frankenstein_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* 
 void decoy_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(decoy_entered);
-  load_up(w, c, DECOY_LOAD);
+  const uint16_t load = load_up(w, c, DECOY_LOAD);
   push16(w, c, DECOY_MADE_RETURN);
   ran(k, TS_DECOY_ENTER);
-  c->pc = DECOY_ALLOC_PC;
+  stop_nz(c, k, DECOY_ALLOC_PC, load);
 }
 
 // `$81:F204`: one more out, its record where it was begun, drawn, its
@@ -5317,29 +5304,27 @@ void decoy_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, DECOY_DP_HIT, 0);
   set_page(w, c, DECOY_DP_40, 0x0040);
   set_page(w, c, DECOY_DP_TURNS_LEFT, DECOY_TURNS);
-  lda(c, DECOY_START_PICTURES);
   ran(k, TS_DECOY_MADE);
-  c->pc = DECOY_PICTURES_CALL_PC;
+  stop_a(c, k, DECOY_PICTURES_CALL_PC, DECOY_START_PICTURES);
 }
 
 // `$81:F166`, back from its start: its first sleep.
 void decoy_first(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, DECOY_FIRST_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = DECOY_FIRST_SLEEP_PC;
+  stop_a(c, k, DECOY_FIRST_SLEEP_PC, DECOY_FIRST_TICKS);
 }
 
 // --- a tracker's start and end, and the vampire's puff -----------------------
 
-// `$82:F03E`.
+// `$82:F03E`: its weight, and `tracker_begin`, which asks for a record.
 void tracker_enter(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, TRACKER_LOAD);
+  const uint16_t load = load_up(w, c, TRACKER_LOAD);
   ran(k, TS_TRACKER_ENTER);
-  c->pc = TRACKER_BEGIN_CALL_PC;
+  stop_nz(c, k, TRACKER_BEGIN_CALL_PC, load);
 }
 
 // `$82:F04B`: the record `tracker_begin` made, and a tick's sleep.
@@ -5347,28 +5332,26 @@ void tracker_begun(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, TRACKER_DP_RECORD, c->a);
-  lda(c, 0x0001);
   ran(k, TS_TRACKER_BEGUN);
-  c->pc = TRACKER_SLEEP_PC;
+  stop_a(c, k, TRACKER_SLEEP_PC, 0x0001);
 }
 
 // `$82:F05E`: its loop over, its last pictures.
 void tracker_ended(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, TRACKER_DP_RECORD));
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META_BANK), TRACKER_END_PICTURE_BANK);
-  lda(c, TRACKER_END_PICTURES);
+  wram_w16(w, (uint16_t)(page(w, c, TRACKER_DP_RECORD) + ACTOR_META_BANK),
+           TRACKER_END_PICTURE_BANK);
   ran(k, TS_TRACKER_ENDED);
-  c->pc = TRACKER_END_CALL_PC;
+  stop_a(c, k, TRACKER_END_CALL_PC, TRACKER_END_PICTURES);
 }
 
-// `$82:F1E6`.
+// `$82:F1E6`: its weight, and a record asked for.
 void puff_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, PUFF_LOAD);
+  const uint16_t load = load_up(w, c, PUFF_LOAD);
   ran(k, TS_PUFF_ENTER);
-  c->pc = PUFF_ALLOC_CALL_PC;
+  stop_nz(c, k, PUFF_ALLOC_CALL_PC, load);
 }
 
 // The record in A, at the place it was asked for, with its picture and its
@@ -5377,7 +5360,6 @@ static void puff_record(Wram* w, PortCpu* c, uint16_t picture, uint16_t bank,
                         uint16_t flags) {
   const uint16_t record = c->a;
   set_page(w, c, PUFF_DP_RECORD, record);
-  ldy(c, record);
   wram_w16(w, (uint16_t)(record + ACTOR_X), page(w, c, PUFF_DP_X));
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), page(w, c, PUFF_DP_Y));
@@ -5386,25 +5368,24 @@ static void puff_record(Wram* w, PortCpu* c, uint16_t picture, uint16_t bank,
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD),
            wram_r16(w, W_SCHED_CUR_TASK));
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), 0);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) | flags));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) | flags));
 }
 
 // `$82:F1F4`: the record in A, at the place it was asked for, drawn.
 void puff_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   puff_record(w, c, PUFF_PICTURE, PUFF_PICTURE_BANK, ACTOR_DRAW);
-  lda(c, PUFF_PICTURES);
   ran(k, TS_PUFF_MADE);
-  c->pc = PUFF_PICTURES_CALL_PC;
+  stop_a(c, k, PUFF_PICTURES_CALL_PC, PUFF_PICTURES);
 }
 
-// `$83:B1DD`: a piece of the Snakeoid.
+// `$83:B1DD`: a piece of the Snakeoid: its weight, and a record asked for.
 void piece_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, PIECE_LOAD);
+  const uint16_t load = load_up(w, c, PIECE_LOAD);
   ran(k, TS_PIECE_ENTER);
-  c->pc = PIECE_ALLOC_CALL_PC;
+  stop_nz(c, k, PIECE_ALLOC_CALL_PC, load);
 }
 
 // --- the potions' pieces -------------------------------------------------------
@@ -5416,55 +5397,49 @@ void wander_begin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(wander_begun);
   wram_w16(w, (uint16_t)(page(w, c, POSE_DP_RECORD) + 0x0e), 0);
-  lda(c, WANDER_HANDLER);
-  ldy(c, WANDER_HANDLER_BANK);
   ran(k, TS_WANDER_BEGIN);
-  c->pc = WANDER_HANDLER_CALL_PC;
+  stop_ay(c, k, WANDER_HANDLER_CALL_PC, WANDER_HANDLER, WANDER_HANDLER_BANK);
 }
 
-// `$80:DB5E`, drunk: state 8, its frames and its end.
+// `$80:DB5E`, drunk: state 8, its frames and its end. Then a tick's rest,
+// which loads what it uses.
 void wander_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  wram_w16(w, (uint16_t)(record + 0x0e), WANDER_RECORD_0E);
+  wram_w16(w, (uint16_t)(page(w, c, POSE_DP_RECORD) + 0x0e), WANDER_RECORD_0E);
   set_page(w, c, GHOST_DP_STATE, WANDER_STATE);
   set_page(w, c, GHOST_DP_FRAMES_LEFT, WANDER_FRAMES);
   set_page(w, c, WANDER_DP_76, WANDER_76);
-  lda(c, WANDER_ENDS_BY);
-  set_page(w, c, GHOST_DP_ENDS_BY, c->a);
+  set_page(w, c, GHOST_DP_ENDS_BY, WANDER_ENDS_BY);
   ran(k, TS_WANDER_HEARD);
-  c->pc = WANDER_REST_CALL_PC;
+  stop_nz(c, k, WANDER_REST_CALL_PC, WANDER_ENDS_BY);
 }
 
-// `$80:DB7D`: nothing held, and the flashing.
+// `$80:DB7D`: nothing held, and the flashing, `$80:F2C7`, which reads all
+// three.
 void wander_rested(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, GHOST_DP_FIRE_A, 0);
   set_page(w, c, GHOST_DP_FIRE_B, 0);
-  lda(c, WANDER_FLASH_WORD);
-  ldx(c, WANDER_FLASH_TICKS);
-  ldy(c, WANDER_FLASH_TIMES);
   ran(k, TS_WANDER_RESTED);
-  c->pc = WANDER_FLASH_CALL_PC;
+  stop_axy(c, k, WANDER_FLASH_CALL_PC, WANDER_FLASH_WORD, WANDER_FLASH_TICKS,
+           WANDER_FLASH_TIMES);
 }
 
-// `$80:DB8D`: what it holds, and the swap's `JMP`.
+// `$80:DB8D`: what it holds, and the swap's `JMP`, which reads A and Y.
 void wander_flashed(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, WANDER_HELD_WEAPON);
-  ldy(c, WANDER_HELD_ITEM);
   ran(k, TS_WANDER_FLASHED);
-  c->pc = WANDER_SWAP_PC;
+  stop_ay(c, k, WANDER_SWAP_PC, WANDER_HELD_WEAPON, WANDER_HELD_ITEM);
 }
 
-// `$80:D3DC`: the timer, and the 1500 frames.
+// `$80:D3DC`: the timer, and the 1500 frames. The state's `RTS` goes back
+// to the pose loop with A the frames as they were read, and X and Y as the
+// state left them; at the last frame, `JMP $DBDA`.
 static void wander_count(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t timer = page(w, c, POSE_DP_TIMER);
-  lda(c, timer);
   ran(k, TS_WANDER_TIMER);
   if (timer == 0) {
     ran(k, TS_TAKEN);
@@ -5473,11 +5448,12 @@ static void wander_count(Wram* w, PortCpu* c, ThreadStretchWork* k) {
     ran(k, TS_WANDER_TIMER_DEC);
   }
   const uint16_t left = page(w, c, GHOST_DP_FRAMES_LEFT);
-  lda(c, left);
+  c->a = left;
   ran(k, TS_WANDER_LEFT);
-  c->pc = WANDER_STATE_RTS_PC;
   if (left == 0) {
     ran(k, TS_TAKEN);
+    set_nz16(c, left);
+    stop_return(c, k, WANDER_STATE_RTS_PC);
     return;
   }
   set_page(w, c, GHOST_DP_FRAMES_LEFT, (uint16_t)(left - 1));
@@ -5485,25 +5461,26 @@ static void wander_count(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_WANDER_LEFT_DEC);
   if (left != 1) {
     ran(k, TS_TAKEN);
+    stop_return(c, k, WANDER_STATE_RTS_PC);
     return;
   }
   PORT_COVER(wander_over);
   set_page(w, c, GHOST_DP_PACE, 0);
   set_page(w, c, GHOST_DP_ENDS_BY, 0);
   ran(k, TS_WANDER_OVER);
-  c->pc = WANDER_OVER_PC;
+  stop(c, k, WANDER_OVER_PC);
 }
 
 // `$80:D3D1`: the way in A, as the pad's, and doubled.
 static void wander_way(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, PLAYER_DP_BUTTONS, c->a);
-  lda(c, asl16(c, c->a));
-  set_page(w, c, PSN_DP_DIR, c->a);
+  const uint16_t way = asl16(c, c->a);
+  set_page(w, c, PSN_DP_DIR, way);
   ran(k, TS_WANDER_WAY);
-  if (c->a == 0) {
+  if (way == 0) {
     ran(k, TS_TAKEN);
   } else {
-    set_page(w, c, PSN_DP_DIR_HELD, c->a);
+    set_page(w, c, PSN_DP_DIR_HELD, way);
     ran(k, TS_WANDER_FACE);
     ran(k, TS_TAKEN);  // its `BRA`
   }
@@ -5512,16 +5489,16 @@ static void wander_way(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 
 // `$80:D390`: where the player is, to ask who is nearest.
 static void wander_ask(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  ldx(c, page(w, c, GHOST_DP_X));
-  ldy(c, page(w, c, GHOST_DP_Y));
   ran(k, TS_WANDER_ASK);
-  c->pc = WANDER_NEAREST_CALL_PC;
+  stop_xy(c, k, WANDER_NEAREST_CALL_PC, page(w, c, GHOST_DP_X),
+          page(w, c, GHOST_DP_Y));
 }
 
-// `$80:D362`, back from the draw.
+// `$80:D362`, back from the draw: one in thirty-two it turns from the way
+// the pad points, one in thirty-two it follows it, and otherwise it heads
+// for whoever is nearest. X is the ROM's, for the state's `RTS`.
 void wander_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t drawn = (uint16_t)(c->a & 0x001fu);
-  lda(c, drawn);
   ran(k, TS_WANDER_AND);
   cmp16(c, drawn, 1);
   ran(k, TS_WANDER_IS);
@@ -5529,21 +5506,22 @@ void wander_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t pad = wram_r16(w, (uint16_t)(W_WANDER_PAD_DIR + player));
   if (drawn == 1) {
     ran(k, TS_TAKEN);
-    ldx(c, player);
-    lda(c, pad);
+    c->x = player;
     ran(k, TS_WANDER_AWAY_PAD);
     if (pad == 0) {
       ran(k, TS_TAKEN);
       wander_ask(w, c, k);
       return;
     }
-    ldx(c, pad);
-    lda(c, rom_word(rom, ((uint32_t)POSE_BANK << 16) + WANDER_AWAY + pad));
-    cmp16(c, c->a, page(w, c, PLAYER_DP_BUTTONS));
+    c->x = pad;
+    const uint16_t away =
+        rom_word(rom, ((uint32_t)POSE_BANK << 16) + WANDER_AWAY + pad);
+    cmp16(c, away, page(w, c, PLAYER_DP_BUTTONS));
     ran(k, TS_WANDER_AWAY);
-    if (c->a != page(w, c, PLAYER_DP_BUTTONS)) {
+    if (away != page(w, c, PLAYER_DP_BUTTONS)) {
       PORT_COVER(wander_turned_away);
       ran(k, TS_TAKEN);
+      c->a = away;
       wander_way(w, c, k);
       return;
     }
@@ -5556,19 +5534,19 @@ void wander_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_WANDER_IS);
   if (drawn == 2) {
     ran(k, TS_TAKEN);
-    ldx(c, player);
+    c->x = player;
     set_c(c, (pad & 1u) != 0);
-    lda(c, (uint16_t)(pad >> 1));
+    const uint16_t way = (uint16_t)(pad >> 1);
     ran(k, TS_WANDER_PAD);
     ran(k, TS_BRANCH);  // `BEQ`
-    if (c->a == 0) {
+    if (way == 0) {
       ran(k, TS_TAKEN);
       wander_ask(w, c, k);
       return;
     }
-    cmp16(c, c->a, page(w, c, PLAYER_DP_BUTTONS));
+    cmp16(c, way, page(w, c, PLAYER_DP_BUTTONS));
     ran(k, TS_WANDER_PAD_SAME);
-    if (c->a == page(w, c, PLAYER_DP_BUTTONS)) {
+    if (way == page(w, c, PLAYER_DP_BUTTONS)) {
       ran(k, TS_TAKEN);
       wander_ask(w, c, k);
       return;
@@ -5576,6 +5554,7 @@ void wander_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     PORT_COVER(wander_followed_pad);
     ran(k, TS_BRANCH);
     ran(k, TS_TAKEN);  // `BRA $D3D1`
+    c->a = way;
     wander_way(w, c, k);
     return;
   }
@@ -5584,7 +5563,9 @@ void wander_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wander_ask(w, c, k);
 }
 
-// `$80:D398`, back from asking who is nearest, with how far in A.
+// `$80:D398`, back from asking who is nearest, with how far in A and who in
+// X. Near, it heads for them, `$80:B22A`, which reads X and Y; far and
+// stood still, a draw for a way; far and moving, on.
 void wander_nearest(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
@@ -5593,36 +5574,33 @@ void wander_nearest(Wram* w, const Rom* rom, PortCpu* c,
   if (c->a < WANDER_NEAR) {
     PORT_COVER(wander_near);
     set_page(w, c, GHOST_DP_PACE, 0);
-    ldy(c, c->x);
-    ldx(c, page(w, c, POSE_DP_RECORD));
     ran(k, TS_WANDER_NEAR);
-    c->pc = WANDER_BEARING_CALL_PC;
+    c->y = c->x;
+    c->x = page(w, c, POSE_DP_RECORD);
+    set_nz16(c, c->x);
+    stop_with(c, k, WANDER_BEARING_CALL_PC, TS_READS_X | TS_READS_Y);
     return;
   }
   ran(k, TS_TAKEN);
-  lda(c, WANDER_SLOW);
-  set_page(w, c, GHOST_DP_PACE, c->a);
+  set_page(w, c, GHOST_DP_PACE, WANDER_SLOW);
   const uint16_t x = page(w, c, GHOST_DP_X);
   const uint16_t y = page(w, c, GHOST_DP_Y);
-  lda(c, x);
   cmp16(c, x, page(w, c, WANDER_DP_LAST_X));
   ran(k, TS_WANDER_FAR);
   bool still = false;
   if (x == page(w, c, WANDER_DP_LAST_X)) {
-    lda(c, y);
     cmp16(c, y, page(w, c, WANDER_DP_LAST_Y));
     ran(k, TS_WANDER_FAR_Y);
     still = y == page(w, c, WANDER_DP_LAST_Y);
   }
   if (still) {
     PORT_COVER(wander_stood);
-    c->pc = WANDER_REDRAW_CALL_PC;
+    stop(c, k, WANDER_REDRAW_CALL_PC);
     return;
   }
   PORT_COVER(wander_far);
   ran(k, TS_TAKEN);
   set_page(w, c, WANDER_DP_LAST_X, x);
-  lda(c, y);
   set_page(w, c, WANDER_DP_LAST_Y, y);
   ran(k, TS_WANDER_MOVED);
   ran(k, TS_TAKEN);  // its `BRA`
@@ -5645,72 +5623,74 @@ void wander_redrawn(Wram* w, const Rom* rom, PortCpu* c,
   // `AND #3 : ASL : ASL : INC : INC : LSR`.
   const uint16_t four = (uint16_t)(((c->a & 3u) << 2) + 2);
   set_c(c, false);  // the `LSR` of an even number
-  lda(c, (uint16_t)(four >> 1));
+  c->a = (uint16_t)(four >> 1);
   ran(k, TS_WANDER_REDRAWN);
   ran(k, TS_TAKEN);  // its `BRA`
   wander_way(w, c, k);
 }
 
 // `$80:DBEA`: bit 4 turned over, and its words cleared, to can be touched.
+// The routines after load what they use.
 void wander_ended(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(wander_ended);
   const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^ FLASH_BIT));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^
+                      FLASH_BIT));
   set_page(w, c, GHOST_DP_STATE, 0);
   set_page(w, c, GHOST_DP_PACE, 0);
   set_page(w, c, GHOST_DP_ENDS_BY, 0);
-  lda(c, 0);
   set_page(w, c, WANDER_DP_76, 0);
   ran(k, TS_WANDER_ENDED);
-  c->pc = WANDER_ENDED_CALL_PC;
+  stop_nz(c, k, WANDER_ENDED_CALL_PC, 0);
 }
 
 // `$80:DBDA`: the flashing, unless something asks it to end.
 void wander_ends(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, GHOST_DP_ENDS_BY));
+  const uint16_t ends_by = page(w, c, GHOST_DP_ENDS_BY);
   ran(k, TS_WANDER_ENDS_TEST);
-  if (c->a != 0) {
+  if (ends_by != 0) {
     PORT_COVER(wander_ends_asked);
     ran(k, TS_TAKEN);
     wander_ended(w, rom, c, k);
     return;
   }
   PORT_COVER(wander_ends_spent);
-  lda(c, WANDER_FLASH_WORD);
-  ldx(c, WANDER_FLASH_TICKS);
-  ldy(c, WANDER_FLASH_TIMES);
   ran(k, TS_WANDER_ENDS_FLASH);
-  c->pc = WANDER_ENDS_FLASH_CALL_PC;
+  stop_axy(c, k, WANDER_ENDS_FLASH_CALL_PC, WANDER_FLASH_WORD,
+           WANDER_FLASH_TICKS, WANDER_FLASH_TIMES);
 }
 
-// `$80:EDE0`: the random potion's draw, to where the one drawn begins.
+// `$80:EDE0`: the random potion's draw, to where the one drawn begins, with
+// A and X the place in the table. The first is the monster, and asks the
+// ground where the player stands, as an enemy's, which reads X and Y.
 void random_drawn(Wram* w, const Rom* rom, PortCpu* c,
                   ThreadStretchWork* k) {
   ran(k, TS_RANDOM_DRAW);
-  draw(w, c, k);
   // `AND #$0007 : ASL : TAX`: the shift's carry is clear.
-  const uint16_t at = (uint16_t)((c->a & 7u) << 1);
-  lda(c, at);
-  ldx(c, at);
+  const uint16_t at = (uint16_t)((draw(w, c, k) & 7u) << 1);
   set_c(c, false);
   ran(k, TS_RANDOM_DRAWN);
   ran(k, TS_RANDOM_JMP);
-  const uint16_t to = rom_word(rom, RANDOM_TABLE + at);
-  c->pc = (c->pc & 0xff0000u) | to;
   PORT_COVER_IF(at == 0, random_drew_monster, random_drew_other);
   if (at == 0) {
-    // `$80:EDFC`: the ground where the player stands, as an enemy's.
-    ldx(c, page(w, c, RANDOM_DP_X));
-    ldy(c, page(w, c, RANDOM_DP_Y));
+    // `$80:EDFC`.
     ran(k, TS_RANDOM_MONSTER);
-    c->pc = RANDOM_MONSTER_ASK_CALL_PC;
+    c->a = at;
+    stop_xy(c, k, RANDOM_MONSTER_ASK_CALL_PC, page(w, c, RANDOM_DP_X),
+            page(w, c, RANDOM_DP_Y));
+    return;
   }
+  c->a = at;
+  c->x = at;
+  set_nz16(c, at);
+  stop_with(c, k, (c->pc & 0xff0000u) | rom_word(rom, RANDOM_TABLE + at),
+            TS_READS_AXY);
 }
 
-// `$80:EE04`: on solid ground nothing at all; otherwise one fewer.
+// `$80:EE04`: on solid ground nothing at all, its `RTS`; otherwise one
+// fewer, which loads what it uses.
 void random_monster_asked(Wram* w, const Rom* rom, PortCpu* c,
                           ThreadStretchWork* k) {
   (void)w;
@@ -5719,11 +5699,11 @@ void random_monster_asked(Wram* w, const Rom* rom, PortCpu* c,
   if (flag(c, PORT_P_C)) {
     PORT_COVER(random_monster_blocked);
     ran(k, TS_TAKEN);
-    c->pc = RANDOM_NOTHING_PC;
+    stop_return(c, k, RANDOM_NOTHING_PC);
     return;
   }
   PORT_COVER(random_monster);
-  c->pc = RANDOM_MONSTER_FEWER_PC;
+  stop(c, k, RANDOM_MONSTER_FEWER_PC);
 }
 
 // `$80:EE17`: health back to ten, and one fewer.
@@ -5731,41 +5711,43 @@ void random_healed(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(random_healed);
-  ldx(c, page(w, c, RANDOM_DP_PLAYER));
-  lda(c, RANDOM_FULL_HEALTH);
-  wram_w16(w, (uint16_t)(W_RANDOM_HEALTH + c->x), c->a);
+  const uint16_t player = page(w, c, RANDOM_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_RANDOM_HEALTH + player), RANDOM_FULL_HEALTH);
   ran(k, TS_RANDOM_HEALED);
-  c->pc = RANDOM_HEALED_FEWER_PC;
+  stop_nz(c, k, RANDOM_HEALED_FEWER_PC, RANDOM_FULL_HEALTH);
 }
 
-// `$80:EE2D`: `$50`, health halved and one more, and one fewer.
+// `$80:EE2D`: `$50`, health halved and one more, and one fewer. The `LSR`
+// leaves C.
 void random_poisoned(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(random_poisoned);
   set_page(w, c, RANDOM_DP_50, RANDOM_50);
-  ldx(c, page(w, c, RANDOM_DP_PLAYER));
-  const uint16_t health = wram_r16(w, (uint16_t)(W_RANDOM_HEALTH + c->x));
-  set_c(c, (health & 1u) != 0);  // `LSR`
-  lda(c, (uint16_t)((health >> 1) + 1));
-  wram_w16(w, (uint16_t)(W_RANDOM_HEALTH + c->x), c->a);
+  const uint16_t player = page(w, c, RANDOM_DP_PLAYER);
+  const uint16_t health = wram_r16(w, (uint16_t)(W_RANDOM_HEALTH + player));
+  set_c(c, (health & 1u) != 0);
+  const uint16_t now = (uint16_t)((health >> 1) + 1);
+  wram_w16(w, (uint16_t)(W_RANDOM_HEALTH + player), now);
   ran(k, TS_RANDOM_POISONED);
-  c->pc = RANDOM_POISONED_FEWER_PC;
+  stop_nz(c, k, RANDOM_POISONED_FEWER_PC, now);
 }
 
-// `$80:EE5B`: the running shoes.
+// `$80:EE5B`: the running shoes, and the `RTS`.
 void random_sped(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(random_sped);
   set_page(w, c, PSN_DP_T3_TAIL, ITEM_SPEED_BITS);
-  lda(c, ITEM_SPEED_FRAMES);
-  set_page(w, c, PSN_DP_T3, c->a);
+  set_page(w, c, PSN_DP_T3, ITEM_SPEED_FRAMES);
   ran(k, TS_RANDOM_SPED);
-  c->pc = RANDOM_SPED_RTS_PC;
+  c->a = ITEM_SPEED_FRAMES;
+  set_nz16(c, ITEM_SPEED_FRAMES);
+  stop_return(c, k, RANDOM_SPED_RTS_PC);
 }
 
 // `$80:EE66`: one fewer of the item held, in decimal; the last gone, the
-// next one selected. `$80:EB48` is the same code, the box's.
+// next one selected. `$80:EB48` is the same code, the box's. With some left
+// it is the `RTS`, with A how many and X where.
 void one_fewer(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const bool box = c->pc == BOX_FEWER_ENTRY_PC;
@@ -5774,24 +5756,24 @@ void one_fewer(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t doubled = asl16(c, held);
   set_c(c, false);  // `CLC`
   const uint16_t at = adc16(c, doubled, page(w, c, RANDOM_DP_ITEMS));
-  ldx(c, at);
   bool carry = true, overflow = false;
   const uint16_t left = bcd_sub16(wram_r16(w, at), 0x0001, &carry, &overflow);
   wram_w16(w, at, left);
-  lda(c, left);
   set_c(c, carry);
   set_v(c, overflow);
+  set_nz16(c, left);
   ran(k, TS_ONE_FEWER);
   if (left != 0) {
     PORT_COVER(one_fewer_left);
     ran(k, TS_TAKEN);
-    c->pc = box ? BOX_FEWER_LEFT_PC : RANDOM_NOTHING_PC;
+    c->a = left;
+    c->x = at;
+    stop_return(c, k, box ? BOX_FEWER_LEFT_PC : RANDOM_NOTHING_PC);
     return;
   }
   PORT_COVER(one_fewer_none);
-  c->pc = box ? BOX_FEWER_NEXT_PC : ONE_FEWER_NEXT_PC;
+  stop(c, k, box ? BOX_FEWER_NEXT_PC : ONE_FEWER_NEXT_PC);
 }
-
 // --- the box's spirits -------------------------------------------------------
 
 // `JSR $F024`: `LDA #1`, and the sleep, with `back` under it.
@@ -5799,18 +5781,17 @@ static void spirit_sleeps(Wram* w, PortCpu* c, ThreadStretchWork* k,
                           uint16_t back) {
   push16(w, c, back);
   ran(k, TS_JSR);
-  lda(c, 1);
   ran(k, TS_LDA_IMM);
-  c->pc = SPIRIT_YIELD_PC;
+  stop_a(c, k, SPIRIT_YIELD_PC, 0x0001);
 }
 
 // `$81:EEB7`: the load up, and its record asked for under `JSR $F099`.
 void spirit_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  load_up(w, c, ARTIFACT_LOAD);
+  const uint16_t load = load_up(w, c, ARTIFACT_LOAD);
   push16(w, c, SPIRIT_SET_RETURN);
   ran(k, TS_ARTIFACT_ENTER);  // the same instructions as weapon 4's
-  c->pc = SPIRIT_ALLOC_CALL_PC;
+  stop_nz(c, k, SPIRIT_ALLOC_CALL_PC, load);
 }
 
 // `$81:F09D`: its record where the player stood, and no handler.
@@ -5838,20 +5819,20 @@ void spirit_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, SPIRIT_DP_PICTURE, 0);
   set_page(w, c, SPIRIT_DP_LIST, SPIRIT_PICTURES);
   set_c(c, false);  // its `CLC`, which nothing after writes over
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_SP_MADE);
-  c->pc = SPIRIT_HANDLER_CALL_PC;
+  stop_ay(c, k, SPIRIT_HANDLER_CALL_PC, 0, 0);
 }
 
-// `$81:F0F2`, back from the draw: which of sixteen records, by the PPU.
+// `$81:F0F2`, back from the draw: which of sixteen records, by the PPU's
+// multiply, which reads A and X.
 void spirit_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  ldx(c, (uint16_t)(c->a & 0x000fu));
-  lda(c, SPIRIT_STRIDE);
   ran(k, TS_SP_DRAWN);
-  c->pc = SPIRIT_MULTIPLY_CALL_PC;
+  c->x = (uint16_t)(c->a & 0x000fu);
+  c->a = SPIRIT_STRIDE;
+  set_nz16(c, SPIRIT_STRIDE);
+  stop_with(c, k, SPIRIT_MULTIPLY_CALL_PC, TS_READS_A | TS_READS_X);
 }
 
 // One axis of a look or a chase: `LDA : SEC : SBC : BPL`, `EOR : INC` when
@@ -5860,11 +5841,9 @@ static bool spirit_within(PortCpu* c, ThreadStretchWork* k, uint16_t from,
                           uint16_t to, int sub, uint16_t* apart) {
   set_c(c, true);
   uint16_t d = sbc16(c, from, to);
-  lda(c, d);
   ran(k, sub);
   if (d & 0x8000u) {
     d = (uint16_t)((d ^ 0xffffu) + 1);
-    lda(c, d);
     ran(k, TS_SR_NEG);
   } else {
     ran(k, TS_TAKEN);
@@ -5879,17 +5858,47 @@ static bool spirit_within(PortCpu* c, ThreadStretchWork* k, uint16_t from,
   return true;
 }
 
+// Is the record one a spirit goes for: alive and touchable (bit 15 and bit
+// 0 of its flags), and of kind 3 or 4? The `LSR` and the compares leave C.
+static bool spirit_wants(Wram* w, PortCpu* c, ThreadStretchWork* k,
+                         uint16_t at) {
+  const uint16_t flags = wram_r16(w, (uint16_t)(at + ACTOR_FLAGS));
+  ran(k, TS_SR_FLAGS);
+  if (!(flags & 0x8000u)) {
+    ran(k, TS_TAKEN);
+    return false;
+  }
+  set_c(c, (flags & 1u) != 0);
+  ran(k, TS_SR_LSR);
+  if (!(flags & 1u)) {
+    ran(k, TS_TAKEN);
+    return false;
+  }
+  const uint16_t kind = wram_r16(w, (uint16_t)(at + 0x0e));
+  cmp16(c, kind, 3);
+  ran(k, TS_SR_KIND);
+  if (kind == 3) {
+    ran(k, TS_TAKEN);
+    return true;
+  }
+  cmp16(c, kind, 4);
+  ran(k, TS_SR_KIND4);
+  if (kind != 4) {
+    ran(k, TS_TAKEN);
+    return false;
+  }
+  return true;
+}
+
 // `$81:F03C`: the next record that will do, or none with the looks spent.
+// Carry set if one is found.
 static bool spirit_look(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   uint16_t at = page(w, c, SPIRIT_DP_AT);
   const uint16_t owner = page(w, c, SPIRIT_DP_OWNER);
-  ldx(c, at);
-  ldy(c, owner);
   ran(k, TS_SR_HEAD);
   for (;;) {
     const uint16_t left = (uint16_t)(page(w, c, SPIRIT_DP_LOOKS) - 1);
     set_page(w, c, SPIRIT_DP_LOOKS, left);
-    set_nz16(c, left);
     ran(k, TS_SR_COUNT);
     if (left & 0x8000u) {
       set_c(c, false);
@@ -5897,12 +5906,9 @@ static bool spirit_look(Wram* w, PortCpu* c, ThreadStretchWork* k) {
       return false;
     }
     ran(k, TS_TAKEN);
-    lda(c, at);
     set_c(c, false);
     at = adc16(c, at, SPIRIT_STRIDE);
-    lda(c, at);
     set_page(w, c, SPIRIT_DP_AT, at);
-    ldx(c, at);
     cmp16(c, at, SPIRIT_LAST);
     ran(k, TS_SR_NEXT);
     if (at == SPIRIT_LAST) {
@@ -5913,41 +5919,13 @@ static bool spirit_look(Wram* w, PortCpu* c, ThreadStretchWork* k) {
         ran(k, TS_TAKEN);
       } else {
         at = SPIRIT_FIRST;
-        ldx(c, at);
         set_page(w, c, SPIRIT_DP_AT, at);
         ran(k, TS_SR_WRAP);
         ran(k, TS_TAKEN);
         continue;
       }
     }
-    const uint16_t flags = wram_r16(w, (uint16_t)(at + ACTOR_FLAGS));
-    lda(c, flags);
-    ran(k, TS_SR_FLAGS);
-    if (!(flags & 0x8000u)) {
-      ran(k, TS_TAKEN);
-      continue;
-    }
-    set_c(c, (flags & 1u) != 0);
-    lda(c, (uint16_t)(flags >> 1));
-    ran(k, TS_SR_LSR);
-    if (!(flags & 1u)) {
-      ran(k, TS_TAKEN);
-      continue;
-    }
-    const uint16_t kind = wram_r16(w, (uint16_t)(at + 0x0e));
-    lda(c, kind);
-    cmp16(c, kind, 3);
-    ran(k, TS_SR_KIND);
-    if (kind == 3) {
-      ran(k, TS_TAKEN);
-    } else {
-      cmp16(c, kind, 4);
-      ran(k, TS_SR_KIND4);
-      if (kind != 4) {
-        ran(k, TS_TAKEN);
-        continue;
-      }
-    }
+    if (!spirit_wants(w, c, k, at)) continue;
     uint16_t apart;
     if (!spirit_within(c, k, wram_r16(w, (uint16_t)(at + ACTOR_X)),
                        wram_r16(w, (uint16_t)(owner + ACTOR_X)), TS_SR_SUB,
@@ -5965,10 +5943,9 @@ static bool spirit_look(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 }
 
 // `$81:EEC4`: ten tries, and a look. Something found is chased; nothing, and
-// the spirit flies off.
+// the spirit flies off, by a draw that reads the carry the look left.
 static void spirit_seek(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, SPIRIT_TRIES);
-  set_page(w, c, SPIRIT_DP_TRIES, c->a);
+  set_page(w, c, SPIRIT_DP_TRIES, SPIRIT_TRIES);
   ran(k, TS_SP_SEEK);
   const bool found = spirit_look(w, c, k);
   ran(k, TS_BRANCH);  // `BCS $EED1`
@@ -5982,10 +5959,9 @@ static void spirit_seek(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   PORT_COVER(spirit_gave_up);
   ran(k, TS_SP_JMP);
   wram_w16(w, W_BOX_SPIRITS, (uint16_t)(wram_r16(w, W_BOX_SPIRITS) - 1));
-  lda(c, SPIRIT_FLY_TICKS);
-  set_page(w, c, SPIRIT_DP_STEPS, c->a);
+  set_page(w, c, SPIRIT_DP_STEPS, SPIRIT_FLY_TICKS);
   ran(k, TS_SP_FLYOFF);
-  c->pc = SPIRIT_FLY_CALL_PC;
+  stop_nz(c, k, SPIRIT_FLY_CALL_PC, SPIRIT_FLY_TICKS);
 }
 
 // `$81:F0FD`, back from the PPU: where it begins to look, its looks, and the
@@ -5994,10 +5970,8 @@ void spirit_placed(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   set_c(c, false);
-  lda(c, adc16(c, c->a, SPIRIT_FIRST));
-  set_page(w, c, SPIRIT_DP_AT, c->a);
-  lda(c, SPIRIT_LOOKS);
-  set_page(w, c, SPIRIT_DP_LOOKS, c->a);
+  set_page(w, c, SPIRIT_DP_AT, adc16(c, c->a, SPIRIT_FIRST));
+  set_page(w, c, SPIRIT_DP_LOOKS, SPIRIT_LOOKS);
   pull16(w, c);
   ran(k, TS_SP_PLACED);
   spirit_seek(w, c, k);
@@ -6007,7 +5981,6 @@ void spirit_placed(Wram* w, const Rom* rom, PortCpu* c,
 // goes on.
 static void spirit_step(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t record = page(w, c, SPIRIT_DP_RECORD);
-  ldy(c, record);
   set_c(c, false);
   const uint16_t x = adc16(c, page(w, c, SPIRIT_DP_X), page(w, c, SPIRIT_DP_STEP_X));
   set_page(w, c, SPIRIT_DP_X, x);
@@ -6015,11 +5988,9 @@ static void spirit_step(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   set_c(c, false);
   const uint16_t y = adc16(c, page(w, c, SPIRIT_DP_Y), page(w, c, SPIRIT_DP_STEP_Y));
   set_page(w, c, SPIRIT_DP_Y, y);
-  lda(c, y);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
   const uint16_t left = (uint16_t)(page(w, c, SPIRIT_DP_STEPS) - 1);
   set_page(w, c, SPIRIT_DP_STEPS, left);
-  set_nz16(c, left);
   ran(k, TS_SP_MOVE);
   if (left == 0) {
     // `JMP $EED1`, and its `JSR $F024`.
@@ -6034,24 +6005,23 @@ static void spirit_step(Wram* w, PortCpu* c, ThreadStretchWork* k) {
 // `$81:EFF7`: a step of the way it flies, and a tick.
 static void spirit_fly_step(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t record = page(w, c, SPIRIT_DP_RECORD);
-  ldy(c, record);
   set_c(c, false);
   wram_w16(w, (uint16_t)(record + ACTOR_X),
            adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_X)),
                  page(w, c, SPIRIT_DP_STEP_X)));
   set_c(c, false);
-  lda(c, adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)),
-               page(w, c, SPIRIT_DP_STEP_Y)));
-  wram_w16(w, (uint16_t)(record + ACTOR_Y), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y),
+           adc16(c, wram_r16(w, (uint16_t)(record + ACTOR_Y)),
+                 page(w, c, SPIRIT_DP_STEP_Y)));
   ran(k, TS_SP_FLY_MOVE);
   spirit_sleeps(w, c, k, SPIRIT_FLY_RETURN);
 }
 
-// `$81:EF4E`: no tries left, another look; otherwise, toward it.
+// `$81:EF4E`: no tries left, another look; otherwise the way toward it,
+// `$80:B22A`, which reads X and Y.
 static void spirit_far(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t tries = (uint16_t)(page(w, c, SPIRIT_DP_TRIES) - 1);
   set_page(w, c, SPIRIT_DP_TRIES, tries);
-  set_nz16(c, tries);
   ran(k, TS_SP_TRIES);
   if (tries & 0x8000u) {
     PORT_COVER(spirit_tired);
@@ -6061,30 +6031,28 @@ static void spirit_far(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   }
   PORT_COVER(spirit_chased);
   ran(k, TS_TAKEN);
-  ldy(c, page(w, c, SPIRIT_DP_TARGET));
-  ldx(c, page(w, c, SPIRIT_DP_RECORD));
   ran(k, TS_SP_ASK);
-  c->pc = SPIRIT_BEARING_CALL_PC;
+  c->y = page(w, c, SPIRIT_DP_TARGET);
+  c->x = page(w, c, SPIRIT_DP_RECORD);
+  set_nz16(c, c->x);
+  stop_with(c, k, SPIRIT_BEARING_CALL_PC, TS_READS_X | TS_READS_Y);
 }
 
 // `$81:EED4`: the one it chases, gone, far, near enough to tell, or between.
 static void spirit_chase(Wram* w, const Rom* rom, PortCpu* c,
                          ThreadStretchWork* k) {
   const uint16_t target = page(w, c, SPIRIT_DP_TARGET);
-  ldx(c, target);
-  const uint16_t flags = wram_r16(w, (uint16_t)(target + ACTOR_FLAGS));
-  lda(c, flags);
   ran(k, TS_SP_CK_TARGET);
+  // The same tests as a look's, but each failure is the same branch.
+  const uint16_t flags = wram_r16(w, (uint16_t)(target + ACTOR_FLAGS));
   bool gone = !(flags & 0x8000u);
   if (!gone) {
     set_c(c, (flags & 1u) != 0);
-    lda(c, (uint16_t)(flags >> 1));
     ran(k, TS_SR_LSR);
     gone = !(flags & 1u);
   }
   if (!gone) {
     const uint16_t kind = wram_r16(w, (uint16_t)(target + 0x0e));
-    lda(c, kind);
     cmp16(c, kind, 3);
     ran(k, TS_SR_KIND);
     if (kind == 3) {
@@ -6102,7 +6070,6 @@ static void spirit_chase(Wram* w, const Rom* rom, PortCpu* c,
     return;
   }
   const uint16_t record = page(w, c, SPIRIT_DP_RECORD);
-  ldy(c, record);
   uint16_t apart;
   // `LDY $0A` is in the first axis's run, the second has none.
   if (!spirit_within(c, k, wram_r16(w, (uint16_t)(record + ACTOR_X)),
@@ -6131,7 +6098,8 @@ static void spirit_chase(Wram* w, const Rom* rom, PortCpu* c,
     spirit_far(w, c, k);
     return;
   }
-  // `$81:EF1B`: everything in a box about it is told.
+  // `$81:EF1B`: everything in a box about it is told, which loads what it
+  // uses.
   PORT_COVER(spirit_told);
   const uint16_t x = wram_r16(w, (uint16_t)(record + ACTOR_X));
   const uint16_t y = wram_r16(w, (uint16_t)(record + ACTOR_Y));
@@ -6145,11 +6113,11 @@ static void spirit_chase(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, W_SPIRIT_BOX_TOP, top);
   set_c(c, false);
   wram_w16(w, W_SPIRIT_BOX_BOTTOM, adc16(c, top, SPIRIT_BOX));
-  ldx(c, page(w, c, SPIRIT_DP_ROW));
-  lda(c, rom_word(rom, ((uint32_t)c->db << 16) + SPIRIT_IDS + c->x));
-  wram_w16(w, W_SPIRIT_BOX_ID, c->a);
+  const uint16_t id = rom_word(
+      rom, ((uint32_t)c->db << 16) + SPIRIT_IDS + page(w, c, SPIRIT_DP_ROW));
+  wram_w16(w, W_SPIRIT_BOX_ID, id);
   ran(k, TS_SP_BOX);
-  c->pc = SPIRIT_TELL_CALL_PC;
+  stop_nz(c, k, SPIRIT_TELL_CALL_PC, id);
 }
 
 // `$81:F02B`, a tick on: the next of its six pictures, and the `RTS` to
@@ -6170,7 +6138,6 @@ void spirit_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   // `$81:FF2A`, as weapon 4's shot shows its.
   const uint16_t record = page(w, c, SPIRIT_DP_RECORD);
   const uint32_t list = ((uint32_t)c->db << 16) + page(w, c, SPIRIT_DP_LIST);
-  ldx(c, record);
   const uint16_t at = asl16(c, doubled);
   const uint16_t mask = bus_r16(w, rom, (list + at) & 0xffffffu);
   ran(k, TS_ARTIFACT_PICTURE);
@@ -6184,9 +6151,8 @@ void spirit_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     ran(k, TS_ARTIFACT_ORA);
     ran(k, TS_TAKEN);
   }
-  ldy(c, (uint16_t)(at + 2));
-  lda(c, bus_r16(w, rom, (list + at + 2) & 0xffffffu));
-  wram_w16(w, (uint16_t)(record + ACTOR_META), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_META),
+           bus_r16(w, rom, (list + at + 2) & 0xffffffu));
   ran(k, TS_ARTIFACT_SHOWN);
   const uint16_t back = pull16(w, c);
   if (back == SPIRIT_CHASE_RETURN) {
@@ -6200,10 +6166,9 @@ void spirit_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     spirit_step(w, c, k);
     return;
   }
-  // `$81:F00E`: a step more, or the end.
+  // `$81:F00E`: a step more, or the end, which loads what it uses.
   const uint16_t left = (uint16_t)(page(w, c, SPIRIT_DP_STEPS) - 1);
   set_page(w, c, SPIRIT_DP_STEPS, left);
-  set_nz16(c, left);
   ran(k, TS_SP_FLY_COUNT);
   if (left != 0) {
     ran(k, TS_TAKEN);
@@ -6211,7 +6176,7 @@ void spirit_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     return;
   }
   PORT_COVER(spirit_gone);
-  c->pc = SPIRIT_END_PC;
+  stop_nz(c, k, SPIRIT_END_PC, left);
 }
 
 // `$81:EF4B`, back from telling: another look.
@@ -6228,7 +6193,6 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
   const uint16_t bearing = c->a;
   set_page(w, c, SPIRIT_DP_BEARING, bearing);
   uint16_t way = page(w, c, SPIRIT_DP_WAY);
-  lda(c, way);
   cmp16(c, way, bearing);
   ran(k, TS_SP_TURN_TEST);
   if (way == bearing) {
@@ -6238,12 +6202,10 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
     // How far round each way, in eighths.
     set_c(c, true);
     uint16_t cw = sbc16(c, bearing, way);
-    lda(c, cw);
     ran(k, TS_SP_TURN_CW);
     if (cw & 0x8000u) {
       set_c(c, false);
       cw = adc16(c, cw, 8);
-      lda(c, cw);
       ran(k, TS_SP_TURN_ADD);
     } else {
       ran(k, TS_TAKEN);
@@ -6251,12 +6213,10 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
     set_page(w, c, SPIRIT_DP_STEPS, cw);
     set_c(c, true);
     uint16_t ccw = sbc16(c, way, bearing);
-    lda(c, ccw);
     ran(k, TS_SP_TURN_CCW);
     if (ccw & 0x8000u) {
       set_c(c, false);
       ccw = adc16(c, ccw, 8);
-      lda(c, ccw);
       ran(k, TS_SP_TURN_ADD);
     } else {
       ran(k, TS_TAKEN);
@@ -6265,10 +6225,10 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
     ran(k, TS_SP_TURN_CMP);
     bool up;
     if (ccw == cw) {
+      // A tie goes the way it turned last.
       ran(k, TS_TAKEN);
-      lda(c, page(w, c, SPIRIT_DP_TURNED));
       ran(k, TS_SP_TURN_TIE);
-      up = c->a != 0;
+      up = page(w, c, SPIRIT_DP_TURNED) != 0;
       if (!up) ran(k, TS_TAKEN);
     } else {
       ran(k, TS_BRANCH);  // `BCS`
@@ -6295,10 +6255,8 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
       set_page(w, c, SPIRIT_DP_TURNED, 0);
       ran(k, TS_SP_TURN_DOWN);
     }
-    lda(c, way);
     ran(k, TS_SP_TURN_WRAP);
     if (way == 0) {
-      lda(c, 8);
       ran(k, TS_SP_TURN_EIGHT);
       ran(k, TS_TAKEN);
       way = 8;
@@ -6307,7 +6265,6 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
       cmp16(c, way, 9);
       ran(k, TS_WANDER_IS);
       if (way == 9) {
-        lda(c, 1);
         ran(k, TS_LDA_IMM);
         way = 1;
       } else {
@@ -6319,11 +6276,9 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
   set_page(w, c, SPIRIT_DP_WAY, way);
   const uint16_t row = (uint16_t)(way << 2);
   set_c(c, ((way << 1) & 0x8000u) != 0);
-  ldx(c, row);
   const uint32_t steps = ((uint32_t)c->db << 16) + SPIRIT_STEPS + row;
   set_page(w, c, SPIRIT_DP_STEP_X, bus_r16(w, rom, steps & 0xffffffu));
   set_page(w, c, SPIRIT_DP_STEP_Y, bus_r16(w, rom, (steps + 2) & 0xffffffu));
-  lda(c, 2);
   set_page(w, c, SPIRIT_DP_STEPS, 2);
   ran(k, TS_SP_WAY);
   spirit_step(w, c, k);
@@ -6333,48 +6288,43 @@ void spirit_bearing(Wram* w, const Rom* rom, PortCpu* c,
 void spirit_fly(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t row = (uint16_t)(((c->a & 7u) + 1) << 2);
   set_c(c, false);
-  ldx(c, row);
   const uint32_t steps = ((uint32_t)c->db << 16) + SPIRIT_STEPS + row;
   set_page(w, c, SPIRIT_DP_STEP_X, bus_r16(w, rom, steps & 0xffffffu));
-  lda(c, bus_r16(w, rom, (steps + 2) & 0xffffffu));
-  set_page(w, c, SPIRIT_DP_STEP_Y, c->a);
+  set_page(w, c, SPIRIT_DP_STEP_Y, bus_r16(w, rom, (steps + 2) & 0xffffffu));
   ran(k, TS_SP_FLY_WAY);
   spirit_fly_step(w, c, k);
 }
 
 // --- the box ------------------------------------------------------------------
 
-// `$80:EBE6`: refused while spirits are out.
+// `$80:EBE6`: refused while spirits are out, its `RTS` with A how many.
+// The compare's flags are left.
 void box_open(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t out = wram_r16(w, W_BOX_SPIRITS);
-  lda(c, out);
   cmp16(c, out, 1);
   ran(k, TS_BOX_TEST);
   if (out >= 1) {
     PORT_COVER(box_busy);
     ran(k, TS_TAKEN);
-    c->pc = BOX_BUSY_RTS_PC;
+    c->a = out;
+    stop_return(c, k, BOX_BUSY_RTS_PC);
     return;
   }
   PORT_COVER(box_opened);
-  c->pc = BOX_UNHANDLED_CALL_PC;
+  stop(c, k, BOX_UNHANDLED_CALL_PC);
 }
 
 // `$80:EBFB`: where the spirits begin, the box's picture, and the first.
 void box_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, BOX_DP_X, page(w, c, GHOST_DP_X));
   set_page(w, c, BOX_DP_Y, page(w, c, GHOST_DP_Y));
-  ldx(c, page(w, c, POSE_DP_PICTURES_ROW));
-  set_page(w, c, BOX_DP_ROW, c->x);
-  const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  wram_w16(w, (uint16_t)(record + ACTOR_META),
-           rom_word(rom, ((uint32_t)POSE_BANK << 16) + BOX_PICTURES + c->x));
-  lda(c, BOX_SPIRIT);
-  ldy(c, BOX_SPIRIT_BANK);
+  const uint16_t row = page(w, c, POSE_DP_PICTURES_ROW);
+  set_page(w, c, BOX_DP_ROW, row);
+  wram_w16(w, (uint16_t)(page(w, c, POSE_DP_RECORD) + ACTOR_META),
+           rom_word(rom, ((uint32_t)POSE_BANK << 16) + BOX_PICTURES + row));
   ran(k, TS_BOX_HEARD);
-  c->pc = BOX_SPAWN_CALL_PC;
+  stop_ay(c, k, BOX_SPAWN_CALL_PC, BOX_SPIRIT, BOX_SPIRIT_BANK);
 }
 
 // `$80:EC19`, `$80:EC2D` and `$80:EC41`: one more out, and a sleep: five
@@ -6383,27 +6333,28 @@ void box_spawned(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   wram_w16(w, W_BOX_SPIRITS, (uint16_t)(wram_r16(w, W_BOX_SPIRITS) + 1));
   const bool last = c->pc == BOX_SPAWNED_3_PC;
-  lda(c, last ? 1 : BOX_TICKS);
   ran(k, TS_BOX_SPAWNED);
-  c->pc = c->pc == BOX_SPAWNED_PC ? BOX_SLEEP_PC
-          : last                  ? BOX_WAIT_PC
-                                  : BOX_SLEEP_2_PC;
+  stop_a(c, k,
+         c->pc == BOX_SPAWNED_PC ? BOX_SLEEP_PC
+         : last                  ? BOX_WAIT_PC
+                                 : BOX_SLEEP_2_PC,
+         last ? 1 : BOX_TICKS);
 }
 
-// `$80:EC4B`: a tick more while any spirit is out.
+// `$80:EC4B`: a tick more while any spirit is out; then the handler back,
+// which loads what it uses.
 void box_waited(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, wram_r16(w, W_BOX_SPIRITS));
+  const uint16_t out = wram_r16(w, W_BOX_SPIRITS);
   ran(k, TS_BOX_WAITED);
-  if (c->a != 0) {
+  if (out != 0) {
     ran(k, TS_TAKEN);
-    lda(c, 1);
     ran(k, TS_LDA_IMM);
-    c->pc = BOX_WAIT_PC;
+    stop_a(c, k, BOX_WAIT_PC, 0x0001);
     return;
   }
   PORT_COVER(box_all_gone);
-  c->pc = BOX_HANDLED_CALL_PC;
+  stop_nz(c, k, BOX_HANDLED_CALL_PC, out);
 }
 
 // `$80:EC53`: carry clear, opened.
@@ -6412,45 +6363,46 @@ void box_done(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_c(c, false);
   ran(k, TS_CLC);
-  c->pc = BOX_BUSY_RTS_PC;
+  stop_return(c, k, BOX_BUSY_RTS_PC);
 }
 
-// `$80:EB66`: a box refused is not spent; one opened is one fewer.
+// `$80:EB66`: a box refused is not spent, its `RTS`; one opened is one
+// fewer.
 void box_back(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   ran(k, TS_BOX_BACK);
   if (flag(c, PORT_P_C)) {
     ran(k, TS_TAKEN);
-    c->pc = BOX_REFUSED_PC;
+    stop_return(c, k, BOX_REFUSED_PC);
     return;
   }
   set_page(w, c, PSN_DP_DIR, 0);
   ran(k, TS_STZ_24);
-  c->pc = BOX_FEWER_PC;
+  stop(c, k, BOX_FEWER_PC);
 }
 
 // `$80:EFFF`, the weapon put away: the pictures of drinking, by the player.
 void potion_pictured(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   PORT_COVER(potion_pictured);
-  ldx(c, page(w, c, POSE_DP_PICTURES_ROW));
-  lda(c, rom_word(rom, ((uint32_t)POSE_BANK << 16) + POTION_PICTURES + c->x));
   ran(k, TS_POTION_PICTURED);
-  c->pc = POTION_PICTURES_CALL_PC;
+  stop_a(c, k, POTION_PICTURES_CALL_PC,
+         rom_word(rom, ((uint32_t)POSE_BANK << 16) + POTION_PICTURES +
+                           page(w, c, POSE_DP_PICTURES_ROW)));
 }
 
 // `$80:F2D9`: bit 4 of the record's flags turned over, and a sleep.
 static void flash_hide(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^ FLASH_BIT));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
-  lda(c, page(w, c, FLASH_DP_TICKS));
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^
+                      FLASH_BIT));
   ran(k, TS_FLASH_HIDE);
-  c->pc = FLASH_HIDE_YIELD_PC;
+  stop_a(c, k, FLASH_HIDE_YIELD_PC, page(w, c, FLASH_DP_TICKS));
 }
 
-// `$80:F2C7`: the word, bit 4 set, and the first half of the first flash.
+// `$80:F2C7`, with the word in A, the ticks in X and the flashes in Y: bit
+// 4 set, and the first half of the first flash.
 void flash_begin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(flash_begun);
@@ -6469,20 +6421,18 @@ void flash_begin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void flash_shown(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) | FLASH_BIT));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
-  lda(c, page(w, c, FLASH_DP_TICKS));
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS),
+           (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
+                      FLASH_BIT));
   ran(k, TS_FLASH_SHOW);
-  c->pc = FLASH_SHOW_YIELD_PC;
+  stop_a(c, k, FLASH_SHOW_YIELD_PC, page(w, c, FLASH_DP_TICKS));
 }
 
-// `$80:F2FB`: another flash, or the last.
+// `$80:F2FB`: another flash, or the last, its `RTS`.
 void flash_hidden(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t left = (uint16_t)(page(w, c, FLASH_DP_LEFT) - 1);
   set_page(w, c, FLASH_DP_LEFT, left);
-  set_nz16(c, left);
   ran(k, TS_FLASH_COUNT);
   if (left != 0) {
     PORT_COVER(flash_again);
@@ -6491,7 +6441,8 @@ void flash_hidden(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     return;
   }
   PORT_COVER(flash_over);
-  c->pc = FLASH_RTS_PC;
+  set_nz16(c, left);
+  stop_return(c, k, FLASH_RTS_PC);
 }
 
 // `$80:DACE`, told of nothing: nothing held, and the drink.
@@ -6501,16 +6452,15 @@ void ghost_begin(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, GHOST_DP_FIRE_A, 0);
   set_page(w, c, GHOST_DP_FIRE_B, 0);
   ran(k, TS_GHOST_BEGIN);
-  c->pc = GHOST_DRINK_CALL_PC;
+  stop(c, k, GHOST_DRINK_CALL_PC);
 }
 
-// `$80:DADC`: state 4.
+// `$80:DADC`: state 4, and a tick's rest.
 void ghost_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, GHOST_STATE);
-  set_page(w, c, GHOST_DP_STATE, c->a);
+  set_page(w, c, GHOST_DP_STATE, GHOST_STATE);
   ran(k, TS_GHOST_HEARD);
-  c->pc = GHOST_REST_CALL_PC;
+  stop_nz(c, k, GHOST_REST_CALL_PC, GHOST_STATE);
 }
 
 // `$80:DAE4`: its end, its frames, and the flashing.
@@ -6519,58 +6469,55 @@ void ghost_rested(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, GHOST_DP_ENDS_BY, GHOST_ENDS_BY);
   set_page(w, c, GHOST_DP_FRAMES_LEFT, GHOST_FRAMES);
   set_page(w, c, GHOST_DP_PACE, 0);
-  lda(c, GHOST_FLASH_WORD);
-  ldx(c, GHOST_FLASH_TICKS);
-  ldy(c, GHOST_FLASH_TIMES);
   ran(k, TS_GHOST_RESTED);
-  c->pc = GHOST_FLASH_CALL_PC;
+  stop_axy(c, k, GHOST_FLASH_CALL_PC, GHOST_FLASH_WORD, GHOST_FLASH_TICKS,
+           GHOST_FLASH_TIMES);
 }
 
-// `$80:DAFC`: what it holds.
+// `$80:DAFC`: what it holds, to the swap, which reads A and Y.
 void ghost_flashed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, GHOST_HELD_WEAPON);
-  ldy(c, GHOST_HELD_ITEM);
   ran(k, TS_GHOST_FLASHED);
-  c->pc = GHOST_SWAP_CALL_PC;
+  stop_ay(c, k, GHOST_SWAP_CALL_PC, GHOST_HELD_WEAPON, GHOST_HELD_ITEM);
 }
 
-// `$80:DB2B`: bit 4 turned over, and its words cleared, to the hands back.
+// `$80:DB2B`: bit 4 turned over, and its words cleared, to the hands back,
+// which load what they use.
 void ghost_ended(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(ghost_ended);
   const uint16_t record = page(w, c, POSE_DP_RECORD);
-  ldy(c, record);
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^ FLASH_BIT));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
+  const uint16_t flags =
+      (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) ^ FLASH_BIT);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), flags);
   set_page(w, c, GHOST_DP_STATE, 0);
   set_page(w, c, GHOST_DP_ENDS_BY, 0);
   set_page(w, c, GHOST_DP_1C, 0);
   ran(k, TS_GHOST_ENDED);
-  c->pc = GHOST_ENDED_CALL_PC;
+  stop_nz(c, k, GHOST_ENDED_CALL_PC, flags);
 }
 
 // `$80:DB08`: the potion spent, with nothing at `$72`: is the ground where
 // the player stands solid? Or something asks it to end, which skips that and
 // the flashing.
 void ghost_ends(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, GHOST_DP_ENDS_BY));
+  const uint16_t ends_by = page(w, c, GHOST_DP_ENDS_BY);
   ran(k, TS_GHOST_ENDS_TEST);
-  if (c->a != 0) {
+  if (ends_by != 0) {
     PORT_COVER(ghost_ends_asked);
     ran(k, TS_TAKEN);
     ghost_ended(w, rom, c, k);
     return;
   }
   PORT_COVER(ghost_ends_spent);
-  ldx(c, page(w, c, GHOST_DP_X));
-  ldy(c, page(w, c, GHOST_DP_Y));
   ran(k, TS_GHOST_ENDS_ASK);
-  c->pc = GHOST_ENDS_ASK_CALL_PC;
+  stop_xy(c, k, GHOST_ENDS_ASK_CALL_PC, page(w, c, GHOST_DP_X),
+          page(w, c, GHOST_DP_Y));
 }
 
-// `$80:DB14`: on solid ground, five frames more; or the end.
+// `$80:DB14`: on solid ground, five frames more, the `RTS`; or the end,
+// which loads what it uses.
 void ghost_ends_asked(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
@@ -6578,14 +6525,15 @@ void ghost_ends_asked(Wram* w, const Rom* rom, PortCpu* c,
   if (!flag(c, PORT_P_C)) {
     PORT_COVER(ghost_ends_clear);
     ran(k, TS_TAKEN);
-    c->pc = GHOST_ENDS_UNHANDLED_PC;
+    stop(c, k, GHOST_ENDS_UNHANDLED_PC);
     return;
   }
   PORT_COVER(ghost_ends_later);
-  lda(c, GHOST_LATER);
-  set_page(w, c, GHOST_DP_FRAMES_LEFT, c->a);
+  set_page(w, c, GHOST_DP_FRAMES_LEFT, GHOST_LATER);
   ran(k, TS_GHOST_ENDS_LATER);
-  c->pc = GHOST_ENDS_LATER_PC;
+  c->a = GHOST_LATER;
+  set_nz16(c, GHOST_LATER);
+  stop_return(c, k, GHOST_ENDS_LATER_PC);
 }
 
 // `$80:DB1F`: the flashing again.
@@ -6593,11 +6541,9 @@ void ghost_ends_flash(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, GHOST_FLASH_WORD);
-  ldx(c, GHOST_FLASH_TICKS);
-  ldy(c, GHOST_FLASH_TIMES);
   ran(k, TS_GHOST_ENDS_FLASH);
-  c->pc = GHOST_ENDS_FLASH_CALL_PC;
+  stop_axy(c, k, GHOST_ENDS_FLASH_CALL_PC, GHOST_FLASH_WORD,
+           GHOST_FLASH_TICKS, GHOST_FLASH_TIMES);
 }
 
 // --- weapon 4's shot -----------------------------------------------------------
@@ -6612,12 +6558,11 @@ void artifact_enter(Wram* w, const Rom* rom, PortCpu* c,
   ran(k, TS_ARTIFACT_ENTER);
   set_page(w, c, ARTIFACT_DP_PICTURES, ARTIFACT_PICTURES);
   const uint16_t owner = page(w, c, ARTIFACT_DP_OWNER);
-  ldy(c, owner);
   set_page(w, c, ARTIFACT_DP_OWNER_X, wram_r16(w, (uint16_t)(owner + ACTOR_X)));
-  lda(c, wram_r16(w, (uint16_t)(owner + ACTOR_Y)));
-  set_page(w, c, ARTIFACT_DP_OWNER_Y, c->a);
+  const uint16_t y = wram_r16(w, (uint16_t)(owner + ACTOR_Y));
+  set_page(w, c, ARTIFACT_DP_OWNER_Y, y);
   ran(k, TS_ARTIFACT_ASK);
-  c->pc = ARTIFACT_ALLOC_CALL_PC;
+  stop_nz(c, k, ARTIFACT_ALLOC_CALL_PC, y);
 }
 
 // `$81:EB5B`: its record, off the screen, with no handler.
@@ -6633,15 +6578,13 @@ void artifact_made(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, (uint16_t)(r + ACTOR_META_BANK), ARTIFACT_META_BANK);
   wram_w16(w, (uint16_t)(r + ACTOR_META), ARTIFACT_META);
   wram_w16(w, (uint16_t)(r + 0x0c), wram_r16(w, W_ARTIFACT_0008));
-  ldx(c, page(w, c, ARTIFACT_DP_PLAYER));
   wram_w16(w, (uint16_t)(r + 0x0e),
-           bus_r16(w, rom, (ARTIFACT_IDS + c->x) & 0xffffffu));
+           bus_r16(w, rom, (ARTIFACT_IDS + page(w, c, ARTIFACT_DP_PLAYER)) &
+                               0xffffffu));
   wram_w16(w, (uint16_t)(r + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(r + ACTOR_FLAGS)) | 0x8000u));
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_ARTIFACT_MADE);
-  c->pc = ARTIFACT_HANDLER_CALL_PC;
+  stop_ay(c, k, ARTIFACT_HANDLER_CALL_PC, 0, 0);
 }
 
 // `$81:EB9D`: the setup's `RTS`, and the sound.
@@ -6649,9 +6592,8 @@ void artifact_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   pull16(w, c);
   ran(k, TS_ARTIFACT_SET);
-  lda(c, ARTIFACT_SFX);
   ran(k, TS_LDA_IMM);
-  c->pc = ARTIFACT_SOUND_CALL_PC;
+  stop_a(c, k, ARTIFACT_SOUND_CALL_PC, ARTIFACT_SFX);
 }
 
 // `$81:EAFA`: the steps begun, and the first sleep.
@@ -6660,24 +6602,22 @@ void artifact_heard(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   set_page(w, c, ARTIFACT_DP_STEP, ARTIFACT_FIRST_STEP);
   ran(k, TS_ARTIFACT_HEARD);
-  lda(c, ARTIFACT_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = ARTIFACT_YIELD_PC;
+  stop_a(c, k, ARTIFACT_YIELD_PC, ARTIFACT_TICKS);
 }
 
 // `$81:EB06`: the next step, its picture and its place; or after the
-// eighth, the load down and the record let go.
+// eighth, the load down and the record let go, which load what they use.
 void artifact_woke(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   const uint16_t step = (uint16_t)(page(w, c, ARTIFACT_DP_STEP) + 2);
   set_page(w, c, ARTIFACT_DP_STEP, step);
-  lda(c, step);
   cmp16(c, step, ARTIFACT_LAST_STEP);
   ran(k, TS_ARTIFACT_STEP);
   if (step == ARTIFACT_LAST_STEP) {
     PORT_COVER(artifact_ended);
     ran(k, TS_TAKEN);
-    c->pc = ARTIFACT_END_PC;
+    stop(c, k, ARTIFACT_END_PC);
     return;
   }
   PORT_COVER(artifact_stepped);
@@ -6685,7 +6625,6 @@ void artifact_woke(Wram* w, const Rom* rom, PortCpu* c,
   // `$81:FF2A`: the step's picture, as `$80:F300` shows one.
   const uint16_t record = page(w, c, ARTIFACT_DP_RECORD);
   const uint32_t list = ((uint32_t)c->db << 16) + page(w, c, ARTIFACT_DP_PICTURES);
-  ldx(c, record);
   const uint16_t at = asl16(c, step);
   const uint16_t mask = bus_r16(w, rom, (list + at) & 0xffffffu);
   ran(k, TS_ARTIFACT_PICTURE);
@@ -6703,23 +6642,21 @@ void artifact_woke(Wram* w, const Rom* rom, PortCpu* c,
   wram_w16(w, (uint16_t)(record + ACTOR_META),
            bus_r16(w, rom, (list + at + 2) & 0xffffffu));
   ran(k, TS_ARTIFACT_SHOWN);
-  // Its place: the owner's, and the step's two words. The second add takes
-  // the first's carry.
+  // Its place: the owner's, and the step's two words. The first add takes
+  // the `ASL`'s carry, and the second the first's.
   const uint16_t owner = page(w, c, ARTIFACT_DP_OWNER);
-  ldx(c, asl16(c, step));
-  const uint32_t steps = ((uint32_t)c->db << 16) + (ARTIFACT_STEPS & 0xffffu) + c->x;
+  const uint16_t row = asl16(c, step);
+  const uint32_t steps = ((uint32_t)c->db << 16) + (ARTIFACT_STEPS & 0xffffu) + row;
   const uint16_t x = adc16(c, wram_r16(w, (uint16_t)(owner + ACTOR_X)),
                            bus_r16(w, rom, steps & 0xffffffu));
   const uint16_t y = adc16(c, wram_r16(w, (uint16_t)(owner + ACTOR_Y)),
                            bus_r16(w, rom, (steps + 2) & 0xffffffu));
-  ldy(c, record);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
   wram_w16(w, (uint16_t)(record + ACTOR_X), x);
   ran(k, TS_ARTIFACT_PLACE);
   ran(k, TS_TAKEN);  // its `BRA`
-  lda(c, ARTIFACT_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = ARTIFACT_YIELD_PC;
+  stop_a(c, k, ARTIFACT_YIELD_PC, ARTIFACT_TICKS);
 }
 
 // --- a sparkle -----------------------------------------------------------------
@@ -6727,9 +6664,8 @@ void artifact_woke(Wram* w, const Rom* rom, PortCpu* c,
 // `$83:B55E`: its placement, retired.
 void sparkle_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, SPARKLE_DP_PLACEMENT));
   ran(k, TS_LDA_DP);
-  c->pc = SPARKLE_MARK_CALL_PC;
+  stop_a(c, k, SPARKLE_MARK_CALL_PC, page(w, c, SPARKLE_DP_PLACEMENT));
 }
 
 // `$83:B564`: where it is kept, and a record asked for, under `JSR $B616`.
@@ -6738,24 +6674,23 @@ void sparkle_marked(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   jsr_and_back(w, c, (uint16_t)(SPARKLE_PLACE_RETURN - 2), k);
   set_page(w, c, SPARKLE_DP_X, page(w, c, SPARKLE_DP_PLACE_X));
-  lda(c, page(w, c, SPARKLE_DP_PLACE_Y));
-  set_page(w, c, SPARKLE_DP_Y, c->a);
+  const uint16_t y = page(w, c, SPARKLE_DP_PLACE_Y);
+  set_page(w, c, SPARKLE_DP_Y, y);
   set_page(w, c, SPARKLE_DP_10, 0);
   set_page(w, c, SPARKLE_DP_BLINK, 0);
   set_page(w, c, SPARKLE_DP_DONE, 0);
   ran(k, TS_SPARKLE_PLACE);
   push16(w, c, SPARKLE_SET_RETURN);
   ran(k, TS_JSR);
-  c->pc = SPARKLE_ALLOC_CALL_PC;
+  stop_nz(c, k, SPARKLE_ALLOC_CALL_PC, y);
 }
 
 // `$83:B61A`: its record, with no handler.
 void sparkle_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(sparkle_made);
-  set_page(w, c, SPARKLE_DP_RECORD, c->a);
   const uint16_t r = c->a;
-  ldx(c, r);
+  set_page(w, c, SPARKLE_DP_RECORD, r);
   wram_w16(w, (uint16_t)(r + ACTOR_X), page(w, c, SPARKLE_DP_PLACE_X));
   wram_w16(w, (uint16_t)(r + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(r + ACTOR_Y), page(w, c, SPARKLE_DP_PLACE_Y));
@@ -6767,30 +6702,26 @@ void sparkle_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(r + ACTOR_FLAGS),
            (uint16_t)(wram_r16(w, (uint16_t)(r + ACTOR_FLAGS)) |
                       SPARKLE_FLAGS));
-  lda(c, 0);
-  ldy(c, 0);
   ran(k, TS_SPARKLE_MADE);
-  c->pc = SPARKLE_HANDLER_CALL_PC;
+  stop_ay(c, k, SPARKLE_HANDLER_CALL_PC, 0, 0);
 }
 
 // Back in the loop from `$83:B57F`: three ticks more, or, once a player came
 // near, the record let go.
 static void sparkle_back(Wram* w, PortCpu* c, ThreadStretchWork* k) {
   c->pc = (uint32_t)(c->pc & 0xff0000u) | (uint16_t)(pull16(w, c) + 1);
-  lda(c, page(w, c, SPARKLE_DP_DONE));
+  const uint16_t done = page(w, c, SPARKLE_DP_DONE);
   ran(k, TS_SPARKLE_BACK);
-  if (c->a == 0) {
+  if (done == 0) {
     PORT_COVER(sparkle_waits);
     ran(k, TS_TAKEN);
-    lda(c, SPARKLE_TICKS);
     ran(k, TS_LDA_IMM);
-    c->pc = SPARKLE_YIELD_PC;
+    stop_a(c, k, SPARKLE_YIELD_PC, SPARKLE_TICKS);
     return;
   }
   PORT_COVER(sparkle_let_go);
-  lda(c, page(w, c, SPARKLE_DP_RECORD));
   ran(k, TS_LDA_DP);
-  c->pc = SPARKLE_FREE_CALL_PC;
+  stop_a(c, k, SPARKLE_FREE_CALL_PC, page(w, c, SPARKLE_DP_RECORD));
 }
 
 // `$83:B659`: the setup's `RTS`, and the loop's first sleep.
@@ -6798,65 +6729,57 @@ void sparkle_set(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   pull16(w, c);
   ran(k, TS_SPARKLE_SET);
-  lda(c, SPARKLE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SPARKLE_YIELD_PC;
+  stop_a(c, k, SPARKLE_YIELD_PC, SPARKLE_TICKS);
 }
 
-// `$83:B571`: is a player near?
+// `$83:B571`: is a player near? `$80:B2A5` reads all three.
 void sparkle_woke(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   push16(w, c, SPARKLE_ASK_RETURN);
   ran(k, TS_JSR);
-  lda(c, SPARKLE_NEAR);
-  ldx(c, page(w, c, SPARKLE_DP_X));
-  ldy(c, page(w, c, SPARKLE_DP_Y));
   ran(k, TS_SPARKLE_ASK);
-  c->pc = SPARKLE_ASK_CALL_PC;
+  stop_axy(c, k, SPARKLE_ASK_CALL_PC, SPARKLE_NEAR, page(w, c, SPARKLE_DP_X),
+           page(w, c, SPARKLE_DP_Y));
 }
 
-// `$83:B58A`: a player came near, or a frame of the blink.
+// `$83:B58A`: a player came near, or a frame of the blink, or the
+// countdown's end and its tick.
 void sparkle_asked(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
-  ldx(c, c->a);
+  const uint16_t found = c->a;
   ran(k, TS_SPARKLE_FOUND_TEST);
-  if (c->x != 0) {
+  if (found != 0) {
     PORT_COVER(sparkle_found);
     ran(k, TS_TAKEN);
-    lda(c, SPARKLE_SFX_FOUND);
     ran(k, TS_LDA_IMM);
-    c->pc = SPARKLE_FOUND_SOUND_PC;
+    stop_a(c, k, SPARKLE_FOUND_SOUND_PC, SPARKLE_SFX_FOUND);
     return;
   }
   const uint16_t left = (uint16_t)(page(w, c, SPARKLE_DP_BLINK) - 1);
-  lda(c, left);
   ran(k, TS_SPARKLE_COUNT);
   if (!(left & 0x8000u)) {
     PORT_COVER(sparkle_blinked);
     set_page(w, c, SPARKLE_DP_BLINK, left);
     // `AND #8 : LSR : LSR`: the second picture while bit 3 is set.
-    const uint16_t which = (uint16_t)(left & SPARKLE_BLINK_BIT);
+    const uint16_t which = (uint16_t)((left & SPARKLE_BLINK_BIT) >> 2);
     set_c(c, false);
-    ldx(c, (uint16_t)(which >> 2));
-    const uint16_t record = page(w, c, SPARKLE_DP_RECORD);
-    ldy(c, record);
-    lda(c, rom_word(rom, ((uint32_t)(c->pc >> 16) << 16) + SPARKLE_PICTURES +
-                             c->x));
-    wram_w16(w, (uint16_t)(record + ACTOR_META), c->a);
+    wram_w16(w, (uint16_t)(page(w, c, SPARKLE_DP_RECORD) + ACTOR_META),
+             rom_word(rom, ((uint32_t)(c->pc >> 16) << 16) + SPARKLE_PICTURES +
+                               which));
     ran(k, TS_SPARKLE_BLINK);
     sparkle_back(w, c, k);
     return;
   }
   ran(k, TS_TAKEN);
   push16(w, c, left);
-  lda(c, wram_r16(w, W_APU_SOUNDS));
-  cmp16(c, c->a, SPARKLE_SOUNDS);
+  const uint16_t samples = wram_r16(w, W_APU_SOUNDS);
+  cmp16(c, samples, SPARKLE_SOUNDS);
   ran(k, TS_SPARKLE_SOUNDS);
-  if (c->a == SPARKLE_SOUNDS) {
+  if (samples == SPARKLE_SOUNDS) {
     PORT_COVER(sparkle_ticked);
-    lda(c, SPARKLE_SFX_TICK);
     ran(k, TS_LDA_IMM);
-    c->pc = SPARKLE_TICK_SOUND_PC;
+    stop_a(c, k, SPARKLE_TICK_SOUND_PC, SPARKLE_SFX_TICK);
     return;
   }
   PORT_COVER(sparkle_quiet);
@@ -6869,7 +6792,7 @@ void sparkle_heard(Wram* w, const Rom* rom, PortCpu* c,
                    ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, SPARKLE_DP_BLINK, SPARKLE_BLINK);
-  lda(c, pull16(w, c));
+  pull16(w, c);  // `PLA`
   ran(k, TS_SPARKLE_AGAIN);
   sparkle_back(w, c, k);
 }
@@ -6880,12 +6803,10 @@ void sparkle_pictured(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
   const uint16_t record = page(w, c, SPARKLE_DP_RECORD);
-  ldy(c, record);
   wram_w16(w, (uint16_t)(record + 0x0e), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_META_BANK), SPARKLE_GONE_PICTURE_BANK);
-  lda(c, SPARKLE_SFX_GONE);
   ran(k, TS_SPARKLE_PICTURED);
-  c->pc = SPARKLE_GONE_SOUND_PC;
+  stop_a(c, k, SPARKLE_GONE_SOUND_PC, SPARKLE_SFX_GONE);
 }
 
 // `$83:B5E4`: done, and back to the loop, which lets the record go.
@@ -6901,18 +6822,16 @@ void sparkle_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void piece_made(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   puff_record(w, c, PIECE_PICTURE, PIECE_PICTURE_BANK, PIECE_FLAGS);
-  lda(c, PIECE_SOUND);
   ran(k, TS_PIECE_MADE);
-  c->pc = PIECE_SOUND_CALL_PC;
+  stop_a(c, k, PIECE_SOUND_CALL_PC, PIECE_SOUND);
 }
 
 // `$83:B226`: its pictures.
 void piece_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, PIECE_PICTURES);
   ran(k, TS_PIECE_HEARD);
-  c->pc = PIECE_PICTURES_CALL_PC;
+  stop_a(c, k, PIECE_PICTURES_CALL_PC, PIECE_PICTURES);
 }
 
 // --- the colour pulse's setup ------------------------------------------------
@@ -6921,15 +6840,13 @@ void piece_heard(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 // where it turns up again.
 void pulse_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(wram_r16(w, W_PALCYCLE_PULSE_LEVEL) &
-                    PALCYCLE_PULSE_NO_GREEN));
-  set_page(w, c, PALCYCLE_PULSE_DP_FLOOR, c->a);
-  set_page(w, c, PALCYCLE_PULSE_DP_NOW, c->a);
-  lda(c, PALCYCLE_PULSE_STEP);
-  set_page(w, c, PALCYCLE_PULSE_DP_STEP, c->a);
-  lda(c, PALCYCLE_PULSE_TICKS);
+  const uint16_t floor = (uint16_t)(wram_r16(w, W_PALCYCLE_PULSE_LEVEL) &
+                                    PALCYCLE_PULSE_NO_GREEN);
+  set_page(w, c, PALCYCLE_PULSE_DP_FLOOR, floor);
+  set_page(w, c, PALCYCLE_PULSE_DP_NOW, floor);
+  set_page(w, c, PALCYCLE_PULSE_DP_STEP, PALCYCLE_PULSE_STEP);
   ran(k, TS_PULSE_ENTER);
-  c->pc = PALCYCLE_PULSE_YIELD_PC;
+  stop_a(c, k, PALCYCLE_PULSE_YIELD_PC, PALCYCLE_PULSE_TICKS);
 }
 
 // --- the big figure's start, and the saucer's --------------------------------
@@ -6948,13 +6865,13 @@ static void jsl_and_back(Wram* w, PortCpu* c, uint16_t jsl_at) {
 // `$80:D9B3`: the change's pictures, by the player.
 void monster_pictured(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
-  ldx(c, page(w, c, POSE_DP_PICTURES_ROW));
-  lda(c, rom_word(rom, MONSTER_PICTURES + c->x));
   ran(k, TS_MONSTER_PICTURES);
-  c->pc = MONSTER_PICTURES_CALL_PC;
+  stop_a(c, k, MONSTER_PICTURES_CALL_PC,
+         rom_word(rom, MONSTER_PICTURES + page(w, c, POSE_DP_PICTURES_ROW)));
 }
 
-// `$80:D9BC`, after them: the monster's words, and the swap.
+// `$80:D9BC`, after them: the monster's words, and the swap, which reads A
+// and Y.
 void monster_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(monster_begun);
@@ -6967,32 +6884,32 @@ void monster_begun(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_page(w, c, PSN_DP_DIR, 0);
   set_page(w, c, PLAYER_DP_STATE, PLAYER_STATE_MONSTER);
   set_page(w, c, FLASHING_DP_ENDS_BY, MONSTER_ENDS_BY);
-  c->a = MONSTER_WEAPON;
-  ldy(c, MONSTER_ITEM);
   ran(k, TS_MONSTER_BEGUN);
-  c->pc = MONSTER_SWAP_CALL_PC;
+  stop_ay(c, k, MONSTER_SWAP_CALL_PC, MONSTER_WEAPON, MONSTER_ITEM);
 }
 
 // --- a player out by the exit -----------------------------------------------
 
 // `$80:FB00`: the player's weight off the level's load, to the `JSR` that
 // leaves them untouchable. The `BMI` after is not taken: below nought it
-// spins, and `TS_NEEDS_PLAYER_LOAD` turns that down.
+// spins, and `TS_NEEDS_PLAYER_LOAD` turns that down. The difference leaves
+// C and V.
 void player_left(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), PLAYER_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
+  const uint16_t load = sbc16(c, wram_r16(w, W_SPAWN_LOAD), PLAYER_LOAD);
+  wram_w16(w, W_SPAWN_LOAD, load);
   ran(k, TS_LEFT_LOAD);
   ran(k, TS_BRANCH);
-  c->pc = PLAYER_LEFT_CALL_PC;
+  stop_nz(c, k, PLAYER_LEFT_CALL_PC, load);
 }
 
-// `$80:FAF6`: the state ended, by the routine at `$72`, if it has one.
+// `$80:FAF6`: the state ended, by the routine at `$72`, if it has one: one
+// of several, so all three go on, with A its address less one.
 void player_leaves(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, page(w, c, FLASHING_DP_ENDS_BY));
+  const uint16_t ends_by = page(w, c, FLASHING_DP_ENDS_BY);
   ran(k, TS_LEAVE_ENDS_ASK);
-  if (c->a == 0) {
+  if (ends_by == 0) {
     PORT_COVER(player_leaves_as_is);
     ran(k, TS_TAKEN);
     player_left(w, rom, c, k);
@@ -7001,41 +6918,38 @@ void player_leaves(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   // `PEA $FAFF : DEC : PHA : RTS`.
   PORT_COVER(player_leaves_ended);
   push16(w, c, PLAYER_LEAVES_BACK);
-  lda(c, (uint16_t)(c->a - 1));
-  push16(w, c, c->a);
+  const uint16_t to = (uint16_t)(ends_by - 1);
+  push16(w, c, to);
   ran(k, TS_LEAVE_ENDS);
-  c->pc = PLAYER_LEAVES_RTS_PC;
+  c->a = to;
+  set_nz16(c, to);
+  stop_with(c, k, PLAYER_LEAVES_RTS_PC, TS_READS_AXY);
 }
 
-// `$80:FB18`, after the rest: their side of the panel.
+// `$80:FB18`, after the rest: their side of the panel, whose `BNE` reads
+// only Z.
 void player_left_panel(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, PLAYER_DP_INDEX));
   ran(k, TS_LEFT_PANEL);
-  c->pc = PLAYER_LEFT_PANEL_CALL_PC;
+  stop_nz(c, k, PLAYER_LEFT_PANEL_CALL_PC, page(w, c, PLAYER_DP_INDEX));
 }
 
-// `$80:FB1E`: a picture of nothing, and the player out.
+// `$80:FB1E`: a picture of nothing, and the player out; eighty ticks.
 void player_left_shown(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
-  ldy(c, page(w, c, POSE_DP_RECORD));
-  lda(c, PLAYER_LEFT_PICTURE);
-  wram_w16(w, (uint16_t)(c->y + ACTOR_META), c->a);
-  ldx(c, page(w, c, PLAYER_DP_INDEX));
-  lda(c, 0x0001);
-  wram_w16(w, (uint16_t)(W_PLAYERS_OUT + c->x), c->a);
-  lda(c, PLAYER_LEFT_TICKS);
+  wram_w16(w, (uint16_t)(page(w, c, POSE_DP_RECORD) + ACTOR_META),
+           PLAYER_LEFT_PICTURE);
+  wram_w16(w, (uint16_t)(W_PLAYERS_OUT + page(w, c, PLAYER_DP_INDEX)), 0x0001);
   ran(k, TS_LEFT_SHOWN);
-  c->pc = PLAYER_LEFT_SLEEP_PC;
+  stop_a(c, k, PLAYER_LEFT_SLEEP_PC, PLAYER_LEFT_TICKS);
 }
 
 // `LDA #$7FFF`, to the long sleep.
 static void player_gone_sleeps(PortCpu* c, ThreadStretchWork* k) {
-  lda(c, PLAYER_GONE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = PLAYER_GONE_SLEEP_PC;
+  stop_a(c, k, PLAYER_GONE_SLEEP_PC, PLAYER_GONE_TICKS);
 }
 
 // `$80:FB35`: with a record for each player the two words differ from the
@@ -7044,17 +6958,15 @@ void player_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t first = wram_r16(w, W_PLAYER_RECORDS);
   set_c(c, false);
-  lda(c, adc16(c, first, wram_r16(w, W_PLAYER_RECORDS + 2)));
-  cmp16(c, c->a, first);
+  const uint16_t both = adc16(c, first, wram_r16(w, W_PLAYER_RECORDS + 2));
+  cmp16(c, both, first);
   ran(k, TS_GONE_RECORDS);
-  if (c->a == first) {
+  if (both == first) {
     PORT_COVER(player_gone_alone);
     ran(k, TS_TAKEN);
   } else {
     PORT_COVER(player_gone_let_go);
-    ldx(c, page(w, c, PLAYER_DP_INDEX));
-    lda(c, 0x0000);
-    wram_w16(w, (uint16_t)(W_PLAYER_RECORDS + c->x), c->a);
+    wram_w16(w, (uint16_t)(W_PLAYER_RECORDS + page(w, c, PLAYER_DP_INDEX)), 0);
     ran(k, TS_GONE_CLEARED);
   }
   player_gone_sleeps(c, k);
@@ -7075,13 +6987,15 @@ void player_gone_again(Wram* w, const Rom* rom, PortCpu* c,
 
 // `$80:DA54`: the monster ended. With its routine still at `$72` it is the
 // exit asking, and there is nothing to show: its words cleared, and to the
-// `JSR` that gives the hands back.
+// `JSR` that gives the hands back. Otherwise the potion's end, which loads
+// what it uses.
 void monster_ends(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, FLASHING_DP_ENDS_BY));
+  const uint16_t ends_by = page(w, c, FLASHING_DP_ENDS_BY);
+  set_nz16(c, ends_by);  // `LDA $72`, which nothing after sets again
   ran(k, TS_MONSTER_ENDS_ASK);
-  if (c->a == 0) {
-    c->pc = MONSTER_ENDS_SHOWN_PC;
+  if (ends_by == 0) {
+    stop(c, k, MONSTER_ENDS_SHOWN_PC);
     return;
   }
   PORT_COVER(monster_ends_unshown);
@@ -7094,15 +7008,16 @@ void monster_ends(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 void monster_ends_shown(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   PORT_COVER(monster_ends_pictured);
-  ldx(c, page(w, c, POSE_DP_PICTURES_ROW));
-  lda(c, bus_r16(w, rom,
-                 (((uint32_t)c->db << 16) + MONSTER_ENDS_PICTURES + c->x) &
-                     0xffffffu));
   ran(k, TS_MONSTER_ENDS_PICTURES);
-  c->pc = MONSTER_ENDS_PICTURES_CALL_PC;
+  stop_a(c, k, MONSTER_ENDS_PICTURES_CALL_PC,
+         bus_r16(w, rom,
+                 (((uint32_t)c->db << 16) + MONSTER_ENDS_PICTURES +
+                  page(w, c, POSE_DP_PICTURES_ROW)) &
+                     0xffffffu));
 }
 
-// `$80:DA67`: its words cleared, and to the `JSR` that gives the hands back.
+// `$80:DA67`: its words cleared, and to the `JSR` that gives the hands back,
+// which loads what it uses.
 void monster_ends_after(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)rom;
@@ -7112,53 +7027,55 @@ void monster_ends_after(Wram* w, const Rom* rom, PortCpu* c,
   set_page(w, c, PLAYER_DP_STATE, 0);
   set_page(w, c, FLASHING_DP_ENDS_BY, 0);
   ran(k, TS_MONSTER_ENDED);
-  c->pc = MONSTER_ENDS_CALL_PC;
+  stop(c, k, MONSTER_ENDS_CALL_PC);
 }
 
 // --- the monster's punch, standing ------------------------------------------
 
 // `JSR $F051` at `jsr_at`: the fist's box. With the cycle at nought it only
-// returns; otherwise its four sides and who is punching go to page zero, and
-// it stops at the `JSL` that tells those in it.
+// returns, A nought, to code that is not known here; otherwise its four
+// sides and who is punching go to page zero, and it stops at the `JSL` that
+// tells those in it, which loads what it uses. The sums leave C and V.
 static void punch_told(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k, uint16_t jsr_at) {
   push16(w, c, (uint16_t)(jsr_at + 2));
   ran(k, TS_JSR);
-  lda(c, page(w, c, POSE_DP_CYCLE));
+  const uint16_t cycle = page(w, c, POSE_DP_CYCLE);
   ran(k, TS_PUNCH_TOLD_HEAD);
-  if (c->a == 0) {
+  if (cycle == 0) {
     PORT_COVER(punch_told_nobody);
     ran(k, TS_TAKEN);
     pull16(w, c);
     ran(k, TS_RTS);
-    c->pc = (c->pc & 0xff0000u) | (uint16_t)(jsr_at + 3);
+    c->a = cycle;
+    set_nz16(c, cycle);
+    stop_return(c, k, (c->pc & 0xff0000u) | (uint16_t)(jsr_at + 3));
     return;
   }
   PORT_COVER(punch_told);
-  c->a = page(w, c, PSN_DP_DIR_HELD);
-  c->a = asl16(c, asl16(c, c->a));
-  ldx(c, c->a);
+  const uint16_t at = asl16(c, asl16(c, page(w, c, PSN_DP_DIR_HELD)));
   const uint32_t boxes = (c->pc & 0xff0000u) | POSE_PUNCH_BOXES;
   static const uint16_t SIDES[] = {W_BOX_LEFT, W_BOX_RIGHT, W_BOX_TOP,
                                    W_BOX_BOTTOM};
   for (int side = 0; side < 4; side++) {
     // `LDA $30 : PHA`, the left, `PLA`, the right; then the same for `$32`.
+    uint16_t from;
     if (side % 2 == 0) {
-      lda(c, page(w, c, side == 0 ? STEP_DP_X : STEP_DP_Y));
-      push16(w, c, c->a);
+      from = page(w, c, side == 0 ? STEP_DP_X : STEP_DP_Y);
+      push16(w, c, from);
     } else {
-      lda(c, pull16(w, c));
+      from = pull16(w, c);
     }
     set_c(c, false);
-    lda(c, adc16(c, c->a,
-                 rom_word(rom, boxes + (uint16_t)(c->x + 2 * side))));
-    wram_w16(w, SIDES[side], c->a);
+    wram_w16(w, SIDES[side],
+             adc16(c, from, rom_word(rom, boxes + (uint16_t)(at + 2 * side))));
   }
-  ldx(c, page(w, c, POSE_DP_PICTURES_ROW));
-  lda(c, rom_word(rom, ((c->pc & 0xff0000u) | POSE_PUNCH_IDS) + c->x));
-  wram_w16(w, W_BOX_ID, c->a);
+  const uint16_t id =
+      rom_word(rom, ((c->pc & 0xff0000u) | POSE_PUNCH_IDS) +
+                        page(w, c, POSE_DP_PICTURES_ROW));
+  wram_w16(w, W_BOX_ID, id);
   ran(k, TS_PUNCH_BOX);
-  c->pc = PUNCH_TELL_PC;
+  stop_nz(c, k, PUNCH_TELL_PC, id);
 }
 
 // `$80:EF82`, back from the sound: the first picture's box.
@@ -7166,29 +7083,26 @@ void punch_first(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   punch_told(w, rom, c, k, PUNCH_FIRST_JSR);
 }
 
-// `$80:EF8F`, four ticks on: the second picture.
+// `$80:EF8F`, four ticks on: the second picture, `$80:F300`, which reads A.
 void punch_again(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, POSE_DP_PUNCH_PICTURE));
   set_c(c, false);
-  lda(c, adc16(c, c->a, PUNCH_NEXT_PICTURE));
+  const uint16_t picture =
+      adc16(c, page(w, c, POSE_DP_PUNCH_PICTURE), PUNCH_NEXT_PICTURE);
   ran(k, TS_PUNCH_AGAIN);
-  c->pc = PUNCH_SHOW_CALL_PC;
+  stop_a(c, k, PUNCH_SHOW_CALL_PC, picture);
 }
 
 // `$80:EF98`, its picture shown: the cycle at two, and its box.
 void punch_second(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, PUNCH_SECOND_CYCLE);
-  set_page(w, c, POSE_DP_CYCLE, c->a);
+  set_page(w, c, POSE_DP_CYCLE, PUNCH_SECOND_CYCLE);
   ran(k, TS_PUNCH_SECOND);
   punch_told(w, rom, c, k, PUNCH_SECOND_JSR);
 }
 
 // `$80:EFAA`, four ticks on: `INC $18`, and the box again.
 void punch_third(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  const uint16_t cycle = (uint16_t)(page(w, c, POSE_DP_CYCLE) + 1);
-  set_page(w, c, POSE_DP_CYCLE, cycle);
-  set_nz16(c, cycle);
+  set_page(w, c, POSE_DP_CYCLE, (uint16_t)(page(w, c, POSE_DP_CYCLE) + 1));
   ran(k, TS_PUNCH_THIRD);
   punch_told(w, rom, c, k, PUNCH_THIRD_JSR);
 }
@@ -7198,7 +7112,7 @@ void punch_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   set_page(w, c, POSE_DP_CYCLE, 0);
   ran(k, TS_PUNCH_OVER);
-  c->pc = PUNCH_RTS_PC;
+  stop_return(c, k, PUNCH_RTS_PC);
 }
 
 // --- the fourth's tile, broken open -----------------------------------------
@@ -7207,10 +7121,10 @@ void punch_over(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 // `$82:DC57`.
 void fourth_prize(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   set_c(c, false);
-  ldx(c, adc16(c, page(w, c, WALK_DP_X), FOURTH_PRIZE_ACROSS));
+  c->x = adc16(c, page(w, c, WALK_DP_X), FOURTH_PRIZE_ACROSS);
   set_c(c, true);
-  ldy(c, sbc16(c, page(w, c, WALK_DP_Y), FOURTH_PRIZE_UP));
-  lda(c, page(w, c, WALK_DP_FACING));
+  c->y = sbc16(c, page(w, c, WALK_DP_Y), FOURTH_PRIZE_UP);
+  c->a = page(w, c, WALK_DP_FACING);
   push8(w, c, (uint8_t)(c->pc >> 16));
   push16(w, c, FOURTH_PRIZE_RETURN);
   ran(k, TS_FOURTH_BACK);
@@ -7219,37 +7133,38 @@ void fourth_prize(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:DC57`: what a broken tile leaves at X and Y, by a byte at random, for
 // one facing the way in A. The player's fourth tile calls it, and so does
-// the bazooka's shot (`port/shot5.h`).
+// the bazooka's shot (`port/shot5.h`). Nothing, or a way it does not want,
+// is its `RTL`; a thing is put back in the level's list, `$80:C97F`, which
+// reads all three; and the thread beside the player is begun.
 void fourth_draw(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   push16(w, c, c->x);
   wram_w16(w, W_FOURTH_FACING, c->a);
   c->pc = FOURTH_PRIZE_DRAW_PC;
   jsl_and_back(w, c, (uint16_t)FOURTH_PRIZE_DRAW_PC);
   ran(k, TS_FOURTH_DRAW);
-  draw(w, c, k);
-  ldx(c, c->a);
-  lda(c, rom_word(rom, FOURTH_PRIZES + c->x));
-  ldx(c, pull16(w, c));
-  lda(c, c->a & 0x00ffu);
-  cmp16(c, c->a, FOURTH_PRIZE_NONE);
+  const uint16_t drawn = draw(w, c, k);
+  const uint16_t prize = rom_word(rom, FOURTH_PRIZES + drawn) & 0x00ffu;
+  c->x = pull16(w, c);
+  c->a = prize;
+  cmp16(c, prize, FOURTH_PRIZE_NONE);
   ran(k, TS_FOURTH_PRIZE);
-  if (c->a == FOURTH_PRIZE_NONE) {
+  if (prize == FOURTH_PRIZE_NONE) {
     PORT_COVER(fourth_prize_none);
     ran(k, TS_TAKEN);
-    c->pc = FOURTH_PRIZE_RTL_PC;
+    stop_return(c, k, FOURTH_PRIZE_RTL_PC);
     return;
   }
-  cmp16(c, c->a, FOURTH_PRIZE_BESIDE);
+  cmp16(c, prize, FOURTH_PRIZE_BESIDE);
   ran(k, TS_FOURTH_NOT_NONE);
-  if (c->a != FOURTH_PRIZE_BESIDE) {
+  if (prize != FOURTH_PRIZE_BESIDE) {
     PORT_COVER(fourth_prize_item);
-    c->pc = FOURTH_PRIZE_ITEM_PC;
+    stop_with(c, k, FOURTH_PRIZE_ITEM_PC, TS_READS_AXY);
     return;
   }
   ran(k, TS_TAKEN);
   // `CMP #6 : BEQ : BCC` and `CMP #$0E : BCC`: not between the two.
   const uint16_t facing = wram_r16(w, W_FOURTH_FACING);
-  lda(c, facing);
+  c->a = facing;
   cmp16(c, facing, FOURTH_FACING_LOW);
   ran(k, TS_FOURTH_FACING);
   const bool low = facing <= FOURTH_FACING_LOW;
@@ -7261,93 +7176,83 @@ void fourth_draw(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
     if (facing < FOURTH_FACING_HIGH) {
       PORT_COVER(fourth_prize_away);
       ran(k, TS_TAKEN);
-      c->pc = FOURTH_PRIZE_RTL_PC;
+      stop_return(c, k, FOURTH_PRIZE_RTL_PC);
       return;
     }
   }
   PORT_COVER(fourth_prize_beside);
   set_c(c, true);
-  lda(c, sbc16(c, c->x, FOURTH_BESIDE_LEFT));
-  set_page(w, c, 0x00, c->a);
+  set_page(w, c, 0x00, sbc16(c, c->x, FOURTH_BESIDE_LEFT));
   set_c(c, true);
-  lda(c, sbc16(c, c->y, FOURTH_BESIDE_UP));
-  set_page(w, c, 0x02, c->a);
-  c->a = FOURTH_BESIDE_THREAD;
-  ldy(c, FOURTH_BESIDE_THREAD_BANK);
+  set_page(w, c, 0x02, sbc16(c, c->y, FOURTH_BESIDE_UP));
   ran(k, TS_FOURTH_BESIDE);
-  c->pc = FOURTH_PRIZE_THREAD_PC;
+  stop_ay(c, k, FOURTH_PRIZE_THREAD_PC, FOURTH_BESIDE_THREAD,
+          FOURTH_BESIDE_THREAD_BANK);
 }
 
 // The four words of an upload for `boss_bg_queue_one`, in the order both
-// starts store them.
-static void upload_words(Wram* w, PortCpu* c, uint16_t src, uint16_t bank) {
-  lda(c, src);
-  wram_w16(w, W_BOSS_BG_ONE_SRC, c->a);
-  lda(c, bank);
-  wram_w16(w, W_BOSS_BG_ONE_BANK, c->a);
-  lda(c, FIGURE_TILES_BYTES);
-  wram_w16(w, W_BOSS_BG_ONE_BYTES, c->a);
-  lda(c, FIGURE_TILES_VRAM);
-  wram_w16(w, W_BOSS_BG_ONE_VRAM, c->a);
+// starts store them; then the queue, which loads what it uses.
+static void upload_words(Wram* w, PortCpu* c, ThreadStretchWork* k,
+                         uint16_t src, uint16_t bank, uint32_t pc) {
+  wram_w16(w, W_BOSS_BG_ONE_SRC, src);
+  wram_w16(w, W_BOSS_BG_ONE_BANK, bank);
+  wram_w16(w, W_BOSS_BG_ONE_BYTES, FIGURE_TILES_BYTES);
+  wram_w16(w, W_BOSS_BG_ONE_VRAM, FIGURE_TILES_VRAM);
+  stop_nz(c, k, pc, FIGURE_TILES_VRAM);
 }
 
-// `$82:9569`.
+// `$82:9569`: its weight, and its colours, `$82:8138`, which reads A and Y.
 void figure_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   load_up(w, c, FIGURE_LOAD);
   push16(w, c, FIGURE_START_RETURN);
   ran(k, TS_FIGURE_ENTER);
-  c->a = FIGURE_COLOURS;
-  ldy(c, FIGURE_COLOURS_BANK);
   ran(k, TS_FIGURE_COLOURS);
-  c->pc = FIGURE_COLOURS_CALL_PC;
+  stop_ay(c, k, FIGURE_COLOURS_CALL_PC, FIGURE_COLOURS, FIGURE_COLOURS_BANK);
 }
 
-// `$82:94EE`.
+// `$82:94EE`: its tiles queued.
 void figure_coloured(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
-  upload_words(w, c, FIGURE_TILES, FIGURE_TILES_BANK);
   ran(k, TS_FIGURE_COLOURED);
-  c->pc = FIGURE_QUEUE_CALL_PC;
+  upload_words(w, c, k, FIGURE_TILES, FIGURE_TILES_BANK, FIGURE_QUEUE_CALL_PC);
 }
 
 // `$82:9511`: `JSL $82:80E0`, which is `LDA $1D54 : RTL`, and while that is
-// not zero its tiles have not all gone up.
+// not zero its tiles have not all gone up. Then it is placed, and its first
+// part asked for.
 void figure_waited(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   jsl_and_back(w, c, (uint16_t)c->pc);
-  lda(c, wram_r16(w, W_BG_DMA_CURSOR));
+  const uint16_t cursor = wram_r16(w, W_BG_DMA_CURSOR);
   ran(k, TS_FIGURE_WAIT_ASK);
-  if (c->a != 0) {
+  if (cursor != 0) {
     PORT_COVER(figure_waits);
     ran(k, TS_TAKEN);
-    lda(c, 0x0001);
     ran(k, TS_LDA_IMM);
-    c->pc = FIGURE_YIELD_PC;
+    stop_a(c, k, FIGURE_YIELD_PC, 0x0001);
     return;
   }
   PORT_COVER(figure_placed);
-  lda(c, FIGURE_PLANE_AT_X);
-  wram_w16(w, W_BOSS_PLANE_AT_X, c->a);
-  lda(c, FIGURE_PLANE_AT_Y);
-  wram_w16(w, W_BOSS_PLANE_AT_Y, c->a);
-  lda(c, page(w, c, FIGURE_DP_PLACE_X));
-  wram_w16(w, W_BOSS_X, c->a);
-  lda(c, page(w, c, FIGURE_DP_PLACE_Y));
-  set_page(w, c, BOSS_DP_HOME_Y, c->a);
-  wram_w16(w, W_BOSS_Y, c->a);
+  wram_w16(w, W_BOSS_PLANE_AT_X, FIGURE_PLANE_AT_X);
+  wram_w16(w, W_BOSS_PLANE_AT_Y, FIGURE_PLANE_AT_Y);
+  wram_w16(w, W_BOSS_X, page(w, c, FIGURE_DP_PLACE_X));
+  const uint16_t y = page(w, c, FIGURE_DP_PLACE_Y);
+  set_page(w, c, BOSS_DP_HOME_Y, y);
+  wram_w16(w, W_BOSS_Y, y);
   set_page(w, c, BOSS_DP_TIMER, 0);
   push16(w, c, FIGURE_PART_RETURNS[0]);
   ran(k, TS_FIGURE_PLACED);
-  c->pc = FIGURE_PART_CALL_PC;
+  stop_nz(c, k, FIGURE_PART_CALL_PC, y);
 }
 
-// `$82:94B8`, with the part's record in A.
+// `$82:94B8`, with the part's record in A: kept on the figure's page, and
+// the next asked for; after the fourth, the figure's words, its handler, and
+// `JSR $89D2` to choose what it does first.
 void figure_part(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   const uint16_t record = c->a;
-  c->x = record;
   wram_w16(w, (uint16_t)(record + ACTOR_X), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Z), 0);
   wram_w16(w, (uint16_t)(record + ACTOR_Y), 0);
@@ -7356,21 +7261,21 @@ void figure_part(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   wram_w16(w, (uint16_t)(record + ACTOR_COLLIDE_ID), FIGURE_PART_COLLIDE_ID);
   wram_w16(w, (uint16_t)(record + ACTOR_THREAD),
            wram_r16(w, W_SCHED_CUR_TASK));
-  lda(c, (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
-                    FIGURE_PART_FLAGS));
-  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), c->a);
+  const uint16_t flags = (uint16_t)(wram_r16(w, (uint16_t)(record + ACTOR_FLAGS)) |
+                                    FIGURE_PART_FLAGS);
+  wram_w16(w, (uint16_t)(record + ACTOR_FLAGS), flags);
   ran(k, TS_FIGURE_PART);
 
   const uint16_t back = pull16(w, c);
   int part = 0;
   while (FIGURE_PART_RETURNS[part] != back) part++;
   set_page(w, c, (uint8_t)(BOSS_PARTS_DP_FIRST + part * BOSS_PARTS_DP_STRIDE),
-           c->x);
+           record);
   if (part < FIGURE_PARTS - 1) {
     PORT_COVER(figure_part_made);
     push16(w, c, FIGURE_PART_RETURNS[part + 1]);
     ran(k, TS_FIGURE_PART_KEPT);
-    c->pc = FIGURE_PART_CALL_PC;
+    stop_nz(c, k, FIGURE_PART_CALL_PC, flags);
     return;
   }
 
@@ -7385,90 +7290,75 @@ void figure_part(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   ran(k, TS_FIGURE_PARTS_KEPT);
   // `JSR $94A4`: none of the four spits out.
   push16(w, c, 0x9553);
-  lda(c, BOSS_SPIT_NONE);
   for (uint8_t at = 0; at < 4 * 8; at += 8)
-    set_page(w, c, (uint8_t)(BOSS_DP_SPIT_RECORD + at), c->a);
+    set_page(w, c, (uint8_t)(BOSS_DP_SPIT_RECORD + at), BOSS_SPIT_NONE);
   set_page(w, c, BOSS_DP_SPIT, 0);
   set_page(w, c, BOSS_DP_SPITS, 0);
   pull16(w, c);
   ran(k, TS_FIGURE_NO_SPITS);
 
-  c->a = FIGURE_HANDLER;
-  ldy(c, FIGURE_HANDLER_BANK);
   ran(k, TS_FIGURE_HANDLER);
+  c->a = FIGURE_HANDLER;
+  c->y = FIGURE_HANDLER_BANK;
+  set_nz16(c, FIGURE_HANDLER_BANK);
   thread_set_handler(w, c);
   ran(k, TS_SET_HANDLER);
-  lda(c, FIGURE_3C);
-  set_page(w, c, FIGURE_DP_3C, c->a);
-  lda(c, BOSS_TEMPER_CALM);
-  set_page(w, c, BOSS_DP_TEMPER, c->a);
+  set_page(w, c, FIGURE_DP_3C, FIGURE_3C);
+  set_page(w, c, BOSS_DP_TEMPER, BOSS_TEMPER_CALM);
   pull16(w, c);
   ran(k, TS_FIGURE_CALM);
 
   push16(w, c, FIGURE_CHOOSE_RETURN);
   ran(k, TS_JSR);
-  c->pc = BOSS_CHOOSE_PC;
+  stop_nz(c, k, BOSS_CHOOSE_PC, BOSS_TEMPER_CALM);
 }
 
-// `$82:873C`.
+// `$82:873C`: its weight, and its colours.
 void saucer_enter(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   load_up(w, c, SAUCER_LOAD);
-  c->a = SAUCER_COLOURS;
-  ldy(c, SAUCER_COLOURS_BANK);
   ran(k, TS_SAUCER_ENTER);
-  c->pc = SAUCER_COLOURS_CALL_PC;
+  stop_ay(c, k, SAUCER_COLOURS_CALL_PC, SAUCER_COLOURS, SAUCER_COLOURS_BANK);
 }
 
 // `$82:8750`: where it is, and the figure `boss_bg_queue` is to draw.
 void saucer_coloured(Wram* w, const Rom* rom, PortCpu* c,
                      ThreadStretchWork* k) {
   (void)rom;
-  lda(c, page(w, c, SAUCER_DP_PLACE_X));
-  wram_w16(w, W_BOSS_X, c->a);
-  lda(c, page(w, c, SAUCER_DP_PLACE_Y));
-  wram_w16(w, W_BOSS_Y, c->a);
-  lda(c, SAUCER_FIGURE);
-  wram_w16(w, BOSS_BG_DP_SRC, c->a);
-  lda(c, SAUCER_FIGURE_BANK);
-  wram_w16(w, BOSS_BG_DP_SRC_BANK, c->a);
+  wram_w16(w, W_BOSS_X, page(w, c, SAUCER_DP_PLACE_X));
+  wram_w16(w, W_BOSS_Y, page(w, c, SAUCER_DP_PLACE_Y));
+  wram_w16(w, BOSS_BG_DP_SRC, SAUCER_FIGURE);
+  wram_w16(w, BOSS_BG_DP_SRC_BANK, SAUCER_FIGURE_BANK);
   ran(k, TS_SAUCER_COLOURED);
-  c->pc = SAUCER_DRAW_CALL_PC;
+  stop_nz(c, k, SAUCER_DRAW_CALL_PC, SAUCER_FIGURE_BANK);
 }
 
-// `$82:876A`.
+// `$82:876A`: its tiles queued.
 void saucer_drawn(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  upload_words(w, c, SAUCER_TILES, FIGURE_TILES_BANK);
   ran(k, TS_SAUCER_DRAWN);
-  c->pc = SAUCER_QUEUE_CALL_PC;
+  upload_words(w, c, k, SAUCER_TILES, FIGURE_TILES_BANK, SAUCER_QUEUE_CALL_PC);
 }
 
-// `$82:8786`, and `JSR $84CE` as far as its call.
+// `$82:8786`, and `JSR $84CE` as far as its call: its words, and who is
+// nearest to where it is.
 void saucer_queued(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  lda(c, 0x0001);
-  set_page(w, c, SAUCER_DP_LIGHTS_WAIT, c->a);
+  set_page(w, c, SAUCER_DP_LIGHTS_WAIT, 0x0001);
   set_page(w, c, SAUCER_DP_LIGHTS_PHASE, 0);
-  lda(c, 0);
-  set_page(w, c, SAUCER_DP_FACING, c->a);
-  set_page(w, c, SAUCER_DP_12, c->a);
-  set_page(w, c, SAUCER_DP_SHOT_WAIT, c->a);
+  set_page(w, c, SAUCER_DP_FACING, 0);
+  set_page(w, c, SAUCER_DP_12, 0);
+  set_page(w, c, SAUCER_DP_SHOT_WAIT, 0);
   set_page(w, c, SAUCER_DP_REACH, 0);
-  lda(c, 0xffff);
-  set_page(w, c, SAUCER_DP_HATCH, c->a);
-  lda(c, SAUCER_FULL_HEALTH);
-  set_page(w, c, SAUCER_DP_HEALTH, c->a);
-  lda(c, SAUCER_SHOTS);
-  set_page(w, c, SAUCER_DP_SHOTS_LEFT, c->a);
+  set_page(w, c, SAUCER_DP_HATCH, 0xffff);
+  set_page(w, c, SAUCER_DP_HEALTH, SAUCER_FULL_HEALTH);
+  set_page(w, c, SAUCER_DP_SHOTS_LEFT, SAUCER_SHOTS);
   push16(w, c, SAUCER_START_RETURN);
   ran(k, TS_SAUCER_QUEUED);
-  lda(c, SAUCER_STATE_HUNT);
-  set_page(w, c, SAUCER_DP_STATE, c->a);
-  ldx(c, wram_r16(w, W_BOSS_X));
-  ldy(c, wram_r16(w, W_BOSS_Y));
+  set_page(w, c, SAUCER_DP_STATE, SAUCER_STATE_HUNT);
   ran(k, TS_SAUCER_NEAREST_ASK);
-  c->pc = SAUCER_NEAREST_CALL_PC;
+  stop_xy(c, k, SAUCER_NEAREST_CALL_PC, wram_r16(w, W_BOSS_X),
+          wram_r16(w, W_BOSS_Y));
 }
 
 // --- the saucer shot down ----------------------------------------------------
@@ -7478,48 +7368,32 @@ void saucer_shot_down(Wram* w, const Rom* rom, PortCpu* c,
                       ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(saucer_downed_paid);
-  ldx(c, SAUCER_AWARD);
-  lda(c, page(w, c, SAUCER_DP_HIT_BY));
   ran(k, TS_SAUCER_SHOT_DOWN);
-  c->pc = SAUCER_SCORE_CALL_PC;
+  pay(c, k, SAUCER_SCORE_CALL_PC, SAUCER_AWARD, page(w, c, SAUCER_DP_HIT_BY));
 }
 
 // `$82:883F`, and `$82:88E5` after its plane has gone up: the mosaic off at
 // the frame's end.
 static void saucer_mosaic_off_ask(PortCpu* c, ThreadStretchWork* k,
                                   uint32_t call) {
-  lda(c, SAUCER_JOB_MOSAIC_OFF);
-  ldy(c, SAUCER_JOB_BANK);
   ran(k, TS_LDA_LDY_IMM);
-  c->pc = call;
+  stop_ay(c, k, call, SAUCER_JOB_MOSAIC_OFF, SAUCER_JOB_BANK);
 }
 
-// `$82:87C9`: counted by the side that hit it, as `$80:9D6A` finds the side,
-// and `JSR $8835`, to shut its hatch if it is open.
+// `$82:87C9`: counted by the side that hit it, and `JSR $8835`, to shut its
+// hatch if it is open: the hatch's record freed, which reads A.
 void saucer_scored(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
-  // `AND #$8000 : ASL A : ROL A : ROL A`: bit 15, doubled.
-  const bool side_b = (page(w, c, SAUCER_DP_HIT_BY) & 0x8000u) != 0;
-  set_c(c, false);
-  lda(c, side_b ? 2 : 0);
+  const uint16_t hit_by = page(w, c, SAUCER_DP_HIT_BY);
   ran(k, TS_SAUCER_SCORED);
   jsl_and_back(w, c, 0x87d1u);
-  ldx(c, 0);
-  cmp16(c, c->a, wram_r16(w, W_SCORE_SLOT_SIDE));
-  ran(k, TS_KILLER_SIDE);
-  if (c->a == wram_r16(w, W_SCORE_SLOT_SIDE)) {
-    ran(k, TS_TAKEN);
-  } else {
-    ldx(c, 2);
-    ran(k, TS_KILLER_OTHER);
-  }
-  ran(k, TS_RTL);
-  count(w, c, (uint16_t)(W_SAUCERS_DOWNED_BY_SIDE + c->x), 1);
+  const uint16_t at = killer_side(w, c, k, hit_by);
+  count(w, c, (uint16_t)(W_SAUCERS_DOWNED_BY_SIDE + at), 1);
   push16(w, c, SAUCER_DEATH_RETURN);
-  lda(c, page(w, c, SAUCER_DP_HATCH));
-  cmp16(c, c->a, 0xffffu);
+  const uint16_t hatch = page(w, c, SAUCER_DP_HATCH);
+  cmp16(c, hatch, 0xffffu);
   ran(k, TS_SAUCER_COUNTED);
-  if (c->a == 0xffffu) {
+  if (hatch == 0xffffu) {
     PORT_COVER(saucer_downed_shut);
     ran(k, TS_TAKEN);
     saucer_mosaic_off_ask(c, k, SAUCER_MOSAIC_OFF_CALL_PC);
@@ -7527,21 +7401,17 @@ void saucer_scored(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   }
   PORT_COVER(saucer_downed_open);
   push16(w, c, SAUCER_DEATH_HATCH_RETURN);
-  lda(c, page(w, c, SAUCER_DP_HATCH));
   ran(k, TS_SAUCER_HATCH_ASK);
-  c->pc = SAUCER_HATCH_FREE_CALL_PC;
+  stop_a(c, k, SAUCER_HATCH_FREE_CALL_PC, page(w, c, SAUCER_DP_HATCH));
 }
 
 // `$82:849C`: its hatch freed, and no more hits.
 void saucer_hatch_freed(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)rom;
-  lda(c, 0xffffu);
-  set_page(w, c, SAUCER_DP_HATCH, c->a);
-  lda(c, 0);
-  ldy(c, 0);
+  set_page(w, c, SAUCER_DP_HATCH, 0xffffu);
   ran(k, TS_SAUCER_HATCH_FREED);
-  c->pc = SAUCER_UNHANDLED_CALL_PC;
+  stop_ay(c, k, SAUCER_UNHANDLED_CALL_PC, 0, 0);
 }
 
 // `$82:883F`, back from shutting it.
@@ -7554,21 +7424,19 @@ void saucer_mosaic_off(Wram* w, const Rom* rom, PortCpu* c,
 
 // `$82:8849`: its colours, by the tick, and the sound on the flash's.
 static void saucer_fall(Wram* w, PortCpu* c, ThreadStretchWork* k) {
-  lda(c, (uint16_t)(wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_BIT));
+  const uint16_t flash = wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_BIT;
   ran(k, TS_SAUCER_FALL_TICK);
-  if (c->a != 0) {
+  if (flash != 0) {
     PORT_COVER(saucer_falls_flashing);
     ran(k, TS_TAKEN);
-    lda(c, SAUCER_FALL_SOUND);
     ran(k, TS_LDA_IMM);
-    c->pc = SAUCER_FALL_SOUND_CALL_PC;
+    stop_a(c, k, SAUCER_FALL_SOUND_CALL_PC, SAUCER_FALL_SOUND);
     return;
   }
   PORT_COVER(saucer_falls_lit);
-  lda(c, SAUCER_COLOURS);
-  ldy(c, SAUCER_COLOURS_BANK);
   ran(k, TS_LDA_LDY_IMM);
-  c->pc = SAUCER_OWN_COLOURS_CALL_PC;
+  stop_ay(c, k, SAUCER_OWN_COLOURS_CALL_PC, SAUCER_COLOURS,
+          SAUCER_COLOURS_BANK);
 }
 
 void saucer_falls(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
@@ -7578,10 +7446,8 @@ void saucer_falls(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
 
 // `$82:8864`, and `$82:88A9` after the last shake: the flash's colours.
 static void saucer_flash_ask(PortCpu* c, ThreadStretchWork* k, uint32_t call) {
-  lda(c, SAUCER_FALL_COLOURS);
-  ldy(c, SAUCER_FALL_COLOURS_BANK);
   ran(k, TS_LDA_LDY_IMM);
-  c->pc = call;
+  stop_ay(c, k, call, SAUCER_FALL_COLOURS, SAUCER_FALL_COLOURS_BANK);
 }
 
 void saucer_fall_heard(Wram* w, const Rom* rom, PortCpu* c,
@@ -7592,26 +7458,26 @@ void saucer_fall_heard(Wram* w, const Rom* rom, PortCpu* c,
 }
 
 // A draw from `rng`, in A, as a shake: `AND #$0007 : SEC : SBC #$0003 : CLC
-// : ADC place : SEC : SBC #from`, where the picture is drawn from.
+// : ADC place : SEC : SBC #from`, where the picture is drawn from. The last
+// difference leaves C and V.
 static uint16_t saucer_shake(PortCpu* c, uint16_t place, uint16_t from) {
-  lda(c, (uint16_t)(c->a & SAUCER_SHAKE_MASK));
   set_c(c, true);
-  lda(c, sbc16(c, c->a, SAUCER_SHAKE_LEFT));
+  uint16_t at = sbc16(c, (uint16_t)(c->a & SAUCER_SHAKE_MASK), SAUCER_SHAKE_LEFT);
   set_c(c, false);
-  lda(c, adc16(c, c->a, place));
+  at = adc16(c, at, place);
   set_c(c, true);
-  lda(c, sbc16(c, c->a, from));
-  return c->a;
+  return sbc16(c, at, from);
 }
 
-// `$82:8872`, with a draw: the picture shaken across.
+// `$82:8872`, with a draw: the picture shaken across, and another draw,
+// which reads only the carry.
 void saucer_shake_x(Wram* w, const Rom* rom, PortCpu* c,
                     ThreadStretchWork* k) {
   (void)rom;
-  wram_w16(w, W_SAUCER_PICTURE_X,
-           saucer_shake(c, wram_r16(w, W_BOSS_X), SAUCER_PICTURE_X_FROM));
+  const uint16_t x = saucer_shake(c, wram_r16(w, W_BOSS_X), SAUCER_PICTURE_X_FROM);
+  wram_w16(w, W_SAUCER_PICTURE_X, x);
   ran(k, TS_SAUCER_SHAKE_X);
-  c->pc = SAUCER_SHAKE_Y_CALL_PC;
+  stop_nz(c, k, SAUCER_SHAKE_Y_CALL_PC, x);
 }
 
 // `$82:8888`, with another: ...and up or down, and two ticks' sleep.
@@ -7620,18 +7486,17 @@ void saucer_shake_y(Wram* w, const Rom* rom, PortCpu* c,
   (void)rom;
   wram_w16(w, W_SAUCER_PICTURE_Y,
            saucer_shake(c, wram_r16(w, W_BOSS_Y), SAUCER_PICTURE_Y_FROM));
-  lda(c, SAUCER_SHAKE_TICKS);
   ran(k, TS_SAUCER_SHAKE_Y);
-  c->pc = SAUCER_SHAKE_SLEEP_PC;
+  stop_a(c, k, SAUCER_SHAKE_SLEEP_PC, SAUCER_SHAKE_TICKS);
 }
 
 // `$82:88A1`: another shake, until a tick with none of bits 1-4.
 void saucer_shake_woke(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
-  lda(c, (uint16_t)(wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_MASK));
+  const uint16_t more = wram_r16(w, W_SCHED_TICK) & SAUCER_FALL_TICK_MASK;
   ran(k, TS_SAUCER_FALL_WOKE);
-  if (c->a != 0) {
+  if (more != 0) {
     ran(k, TS_TAKEN);
     saucer_fall(w, c, k);
     return;
@@ -7645,21 +7510,17 @@ void saucer_last_flashed(Wram* w, const Rom* rom, PortCpu* c,
                          ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, SAUCER_FALL_SOUND);
   ran(k, TS_LDA_IMM);
-  c->pc = SAUCER_LAST_SOUND_CALL_PC;
+  stop_a(c, k, SAUCER_LAST_SOUND_CALL_PC, SAUCER_FALL_SOUND);
 }
 
 // `$82:88BA`: fifteen mosaics to come, and the first queued.
 void saucer_last_heard(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
-  lda(c, SAUCER_MOSAICS);
-  set_page(w, c, SAUCER_DP_MOSAICS_LEFT, c->a);
-  lda(c, SAUCER_JOB_MOSAIC);
-  ldy(c, SAUCER_JOB_BANK);
+  set_page(w, c, SAUCER_DP_MOSAICS_LEFT, SAUCER_MOSAICS);
   ran(k, TS_SAUCER_LAST_HEARD);
-  c->pc = SAUCER_MOSAIC_CALL_PC;
+  stop_ay(c, k, SAUCER_MOSAIC_CALL_PC, SAUCER_JOB_MOSAIC, SAUCER_JOB_BANK);
 }
 
 // `$82:88C9`: two ticks between them.
@@ -7667,12 +7528,12 @@ void saucer_mosaic_queued(Wram* w, const Rom* rom, PortCpu* c,
                           ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, SAUCER_MOSAIC_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SAUCER_MOSAIC_SLEEP_PC;
+  stop_a(c, k, SAUCER_MOSAIC_SLEEP_PC, SAUCER_MOSAIC_TICKS);
 }
 
-// `$82:88D0`: the next, or its plane cleared after the last.
+// `$82:88D0`: the next, or its plane cleared after the last, which loads
+// what it uses.
 void saucer_mosaic_woke(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)rom;
@@ -7680,14 +7541,12 @@ void saucer_mosaic_woke(Wram* w, const Rom* rom, PortCpu* c,
   ran(k, TS_SAUCER_MOSAIC_COUNT);
   if (page(w, c, SAUCER_DP_MOSAICS_LEFT) != 0) {
     ran(k, TS_TAKEN);
-    lda(c, SAUCER_JOB_MOSAIC);
-    ldy(c, SAUCER_JOB_BANK);
     ran(k, TS_LDA_LDY_IMM);
-    c->pc = SAUCER_MOSAIC_CALL_PC;
+    stop_ay(c, k, SAUCER_MOSAIC_CALL_PC, SAUCER_JOB_MOSAIC, SAUCER_JOB_BANK);
     return;
   }
   PORT_COVER(saucer_mosaics_over);
-  c->pc = SAUCER_PLANE_CLEAR_CALL_PC;
+  stop(c, k, SAUCER_PLANE_CLEAR_CALL_PC);
 }
 
 // `$82:88D8`: a tick's sleep.
@@ -7695,9 +7554,8 @@ void saucer_plane_waits(Wram* w, const Rom* rom, PortCpu* c,
                         ThreadStretchWork* k) {
   (void)w;
   (void)rom;
-  lda(c, SAUCER_PLANE_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SAUCER_PLANE_SLEEP_PC;
+  stop_a(c, k, SAUCER_PLANE_SLEEP_PC, SAUCER_PLANE_TICKS);
 }
 
 // `$82:88DF`: `JSL $82:80E0`, which is `LDA $1D54 : RTL`, and while that is
@@ -7706,40 +7564,41 @@ void saucer_plane_woke(Wram* w, const Rom* rom, PortCpu* c,
                        ThreadStretchWork* k) {
   (void)rom;
   jsl_and_back(w, c, (uint16_t)c->pc);
-  lda(c, wram_r16(w, W_BG_DMA_CURSOR));
+  const uint16_t cursor = wram_r16(w, W_BG_DMA_CURSOR);
   ran(k, TS_FIGURE_WAIT_ASK);
-  if (c->a != 0) {
+  if (cursor != 0) {
     PORT_COVER(saucer_plane_clearing);
     ran(k, TS_TAKEN);
-    lda(c, SAUCER_PLANE_TICKS);
     ran(k, TS_LDA_IMM);
-    c->pc = SAUCER_PLANE_SLEEP_PC;
+    stop_a(c, k, SAUCER_PLANE_SLEEP_PC, SAUCER_PLANE_TICKS);
     return;
   }
   PORT_COVER(saucer_plane_cleared);
   saucer_mosaic_off_ask(c, k, SAUCER_LAST_MOSAIC_OFF_CALL_PC);
 }
 
-// `$82:88EF`: back from `JSR $8835`, and its weight off the level's load.
+// `$82:88EF`: back from `JSR $8835`, and its weight off the level's load,
+// and the thread's `RTL` with A the load.
 void saucer_gone(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
   (void)rom;
   PORT_COVER(saucer_gone);
   pull16(w, c);
   set_c(c, true);
-  lda(c, sbc16(c, wram_r16(w, W_SPAWN_LOAD), SAUCER_LOAD));
-  wram_w16(w, W_SPAWN_LOAD, c->a);
+  const uint16_t load = sbc16(c, wram_r16(w, W_SPAWN_LOAD), SAUCER_LOAD);
+  wram_w16(w, W_SPAWN_LOAD, load);
   ran(k, TS_SAUCER_GONE);
-  c->pc = SAUCER_ENDS_PC;
+  c->a = load;
+  set_nz16(c, load);
+  stop_return(c, k, SAUCER_ENDS_PC);
 }
 
 // `$82:84DD`, with the nearest record in X: the spot on the side it is on,
 // as `port/saucer.c`'s `take_aim` sets it, and back for the first sleep.
 void saucer_aimed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
-  c->y = c->x;
+  const uint16_t nearest = c->x;
   const uint16_t me = wram_r16(w, W_BOSS_X);
-  cmp16(c, me, wram_r16(w, (uint16_t)(c->y + ACTOR_X)));
+  cmp16(c, me, wram_r16(w, (uint16_t)(nearest + ACTOR_X)));
   const uint16_t side = flag(c, PORT_P_C) ? 2 : 0;
-  ldx(c, side);
   set_c(c, false);
   set_page(w, c, SAUCER_DP_AIM_X,
            adc16(c, rom_word(rom, (uint32_t)SAUCER_BANK << 16 |
@@ -7750,11 +7609,9 @@ void saucer_aimed(Wram* w, const Rom* rom, PortCpu* c, ThreadStretchWork* k) {
            adc16(c, rom_word(rom, (uint32_t)SAUCER_BANK << 16 |
                                       (uint16_t)(SAUCER_LINE_ASIDE + side)),
                  me));
-  lda(c, 0x0001);
-  set_page(w, c, SAUCER_DP_REAIM_WAIT, c->a);
+  set_page(w, c, SAUCER_DP_REAIM_WAIT, 0x0001);
   pull16(w, c);
   ran(k, TS_SAUCER_AIMED);
-  lda(c, SAUCER_YIELD_TICKS);
   ran(k, TS_LDA_IMM);
-  c->pc = SAUCER_YIELD_PC;
+  stop_a(c, k, SAUCER_YIELD_PC, SAUCER_YIELD_TICKS);
 }

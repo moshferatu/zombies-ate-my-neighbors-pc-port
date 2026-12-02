@@ -3073,7 +3073,15 @@ typedef struct {
   // ...and one that moves to page zero partway: how many of its direct-page
   // instructions ran there, which cost no more on an unaligned page.
   uint16_t dp_on_page_zero;
+  // Which registers the code where it stops reads, `TS_READS_*`: its shim
+  // hands over only those.
+  uint8_t reads;
 } ThreadStretchWork;
+
+#define TS_READS_A 0x01
+#define TS_READS_X 0x02
+#define TS_READS_Y 0x04
+#define TS_READS_AXY 0x07
 
 // What a stretch needs of where it starts.
 typedef enum {
