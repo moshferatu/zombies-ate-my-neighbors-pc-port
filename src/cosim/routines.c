@@ -10869,10 +10869,13 @@ static bool thread_stretch_bank_ok(const CosimRegs* in) {
   static void shim_ts_##name(Wram* w, const Rom* rom, const CosimRegs* in,   \
                              CosimRegs* out) {                               \
     PortCpu c;                                                               \
-    ThreadStretchWork k = {0};                                               \
+    ThreadStretchWork k = {.reads = TS_READS_AXY};                           \
     cpu_from(in, &c);                                                        \
     port(w, rom, &c, &k);                                                    \
     cpu_to(&c, out);                                                         \
+    out->regs = (uint8_t)((k.reads & TS_READS_A ? COSIM_REG_A : 0) |         \
+                          (k.reads & TS_READS_X ? COSIM_REG_X : 0) |         \
+                          (k.reads & TS_READS_Y ? COSIM_REG_Y : 0));         \
     cosim_cost(thread_stretch_cycles(&k, in));                               \
   }
 THREAD_STRETCHES(X)
@@ -23535,6 +23538,13 @@ static void game_over_cost(const GameOverWork* k, const CosimRegs* in) {
   cosim_cost(cosim_run_cycles_dp(&run, fetch_fast(in), (in->d & 0xffu) != 0));
 }
 
+// Which of A, X and Y a `GO_READS_*` set names.
+static uint8_t go_regs(uint8_t reads) {
+  return (uint8_t)((reads & GO_READS_A ? COSIM_REG_A : 0) |
+                   (reads & GO_READS_X ? COSIM_REG_X : 0) |
+                   (reads & GO_READS_Y ? COSIM_REG_Y : 0));
+}
+
 // Each of these is a port of `PortCpu` and a work record; this is the rest.
 #define GAME_OVER_SHIM(name, call)                                           \
   static void shim_go_##name(Wram* w, const Rom* rom, const CosimRegs* in,   \
@@ -23542,10 +23552,11 @@ static void game_over_cost(const GameOverWork* k, const CosimRegs* in) {
     (void)rom;                                                               \
     (void)w;                                                                 \
     PortCpu c;                                                               \
-    GameOverWork k = {0};                                                    \
+    GameOverWork k = {.reads = GO_READS_AXY};                                \
     cpu_from(in, &c);                                                        \
     call;                                                                    \
     cpu_to(&c, out);                                                         \
+    out->regs = go_regs(k.reads);                                            \
     game_over_cost(&k, in);                                                  \
   }
 
@@ -23619,10 +23630,11 @@ static bool guard_top_scores_check(Wram* scratch, const Rom* rom,
 static void shim_top_scores_check(Wram* w, const Rom* rom, const CosimRegs* in,
                                   CosimRegs* out) {
   PortCpu c;
-  TopScoresWork k = {0};
+  TopScoresWork k = {.reads = GO_READS_AXY};
   cpu_from(in, &c);
   top_scores_ask(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = go_regs(k.reads);
   top_scores_cost(&k, in);
 }
 
@@ -23638,10 +23650,11 @@ static bool guard_top_scores_filed(Wram* scratch, const Rom* rom,
 static void shim_top_scores_filed(Wram* w, const Rom* rom, const CosimRegs* in,
                                   CosimRegs* out) {
   PortCpu c;
-  TopScoresWork k = {0};
+  TopScoresWork k = {.reads = GO_READS_AXY};
   cpu_from(in, &c);
   top_scores_file(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = go_regs(k.reads);
   top_scores_cost(&k, in);
 }
 

@@ -8,35 +8,33 @@
 #include "port/frontend.h"  // W_BG3_SCROLL_Y
 #include "port/vblank.h"    // BRIGHTNESS_BLANKED
 
-static void lda(PortCpu* c, uint16_t v) {
-  c->a = v;
-  set_nz16(c, v);
-}
-
-// What a job is asked for with: A the job, Y its bank.
-static void job_words(PortCpu* c, uint16_t job, uint32_t exit) {
+// A job asked for, `vbl_queue_a_add`: A the job, Y its bank, both read.
+static void job_words(PortCpu* c, uint16_t job, uint32_t exit,
+                      GameOverWork* k) {
   c->a = job;
   c->y = GAME_OVER_JOB_BANK;
   set_nz16(c, c->y);
   c->pc = exit;
+  k->reads = GO_READS_A | GO_READS_Y;
 }
 
+// `$80:8A7D`: the shadow 32 lines up, and the text map's job.
 void game_over_scroll_set(Wram* w, PortCpu* c, GameOverWork* k) {
   PORT_COVER(game_over_scroll_set);
-  // `LDA #0 : SEC : SBC #$20`.
+  // `LDA #0 : SEC : SBC #$20`, which leaves C and V.
   set_c(c, true);
-  c->a = sbc16(c, 0, 0x0020);
-  wram_w16(w, W_BG3_SCROLL_Y, c->a);
-  job_words(c, GAME_OVER_TEXT_MAP_JOB, GAME_OVER_SCROLL_SET_EXIT);
+  wram_w16(w, W_BG3_SCROLL_Y, sbc16(c, 0, 0x0020));
+  job_words(c, GAME_OVER_TEXT_MAP_JOB, GAME_OVER_SCROLL_SET_EXIT, k);
   k->blocks[GO_SCROLL_SET]++;
 }
 
 void game_over_ask(PortCpu* c, uint16_t job, uint32_t exit, GameOverWork* k) {
   PORT_COVER(game_over_ask);
-  job_words(c, job, exit);
+  job_words(c, job, exit, k);
   k->blocks[GO_ASK]++;
 }
 
+// `$80:8AD3` reads only X, which of the four.
 void game_over_sprite(Wram* w, PortCpu* c, uint16_t x, bool last,
                       GameOverWork* k) {
   c->x = x;
@@ -51,19 +49,24 @@ void game_over_sprite(Wram* w, PortCpu* c, uint16_t x, bool last,
     k->blocks[GO_SPRITE]++;
   }
   c->pc = GAME_OVER_SPRITE_PC;
+  k->reads = GO_READS_X;
 }
 
 void game_over_rest(PortCpu* c, uint16_t ticks, uint32_t exit,
                     GameOverWork* k) {
   PORT_COVER(game_over_rest);
-  lda(c, ticks);
+  c->a = ticks;
+  set_nz16(c, ticks);
   k->blocks[GO_REST]++;
   c->pc = exit;
+  k->reads = GO_READS_A;
 }
 
+// `$80:8A45`: the screen a step darker and a `WAI`, which goes back round
+// for the next; at black, blanked, and a `WAI` before the `RTL`, which keeps
+// all three.
 void game_over_wait(Wram* w, PortCpu* c, GameOverWork* k) {
   const uint16_t brightness = wram_r16(w, W_BRIGHTNESS_SHADOW);
-  lda(c, brightness);
   k->blocks[GO_FADE_TEST]++;
   if (brightness != 0) {
     PORT_COVER(game_over_fade);
@@ -71,22 +74,28 @@ void game_over_wait(Wram* w, PortCpu* c, GameOverWork* k) {
     set_nz16(c, (uint16_t)(brightness - 1));
     k->blocks[GO_FADE]++;
     c->pc = GAME_OVER_FADE_WAI_PC;
+    k->reads = 0;
     return;
   }
   PORT_COVER(game_over_blank);
   k->blocks[GO_TAKEN]++;
-  lda(c, BRIGHTNESS_BLANKED);
-  wram_w16(w, W_BRIGHTNESS_SHADOW, c->a);
+  wram_w16(w, W_BRIGHTNESS_SHADOW, BRIGHTNESS_BLANKED);
+  c->a = BRIGHTNESS_BLANKED;
+  set_nz16(c, BRIGHTNESS_BLANKED);
   k->blocks[GO_BLANK]++;
   c->pc = GAME_OVER_BLANK_WAI_PC;
+  k->reads = GO_READS_AXY;
 }
 
+// A job's `PLA : CLC`, to its `RTL` back to the queue that ran it.
 void game_over_job_sent(Wram* w, PortCpu* c, GameOverWork* k) {
   PORT_COVER(game_over_job_sent);
-  lda(c, pull16(w, c));
+  c->a = pull16(w, c);
+  set_nz16(c, c->a);
   set_c(c, false);
   k->blocks[GO_JOB_SENT]++;
   c->pc += 2;
+  k->reads = GO_READS_AXY;
 }
 
 bool top_scores_qualify(const Wram* w, int player) {
@@ -100,6 +109,10 @@ bool top_scores_qualify(const Wram* w, int player) {
 }
 
 // --- The top scores ----------------------------------------------------------
+//
+// The check is called from one place, `$80:8508`, and what follows its `RTL`
+// reads no register: the screen's `JSL` is the only stop that hands any on,
+// A and Y. The registers below are the ROM's only where they reach it.
 
 #define W_FILE_AT 0x1e96u    // a count, then the score's address, then a name's
 #define W_FILE_ROW 0x1e9au   // a digit seen, then the row it goes in
@@ -120,119 +133,114 @@ static bool took(TopScores* t, bool taken) {
   return taken;
 }
 
-static bool carry(const PortCpu* c) { return flag(c, PORT_P_C); }
-static bool zero(const PortCpu* c) { return flag(c, PORT_P_Z); }
-
-static void ldx(PortCpu* c, uint16_t v) {
-  c->x = v;
-  set_nz16(c, v);
-}
-
-static void ldy(PortCpu* c, uint16_t v) {
-  c->y = v;
-  set_nz16(c, v);
-}
-
-static void lsr(PortCpu* c) {
-  set_c(c, (c->a & 1u) != 0);
-  lda(c, (uint16_t)(c->a >> 1));
-}
-
+// `PLB`.
 static void plb(TopScores* t) {
   t->c->db = pull8(t->w, t->c);
   set_nz8(t->c, t->c->db);
 }
 
-// `MVP` and `MVN` within bank `$7E`, or from low memory to it: A+1 bytes,
-// down from X and Y or up from them. The data bank is left at `$7E`.
-static void moves(TopScores* t, bool down) {
-  PortCpu* c = t->c;
-  do {
-    wram_w8(t->w, c->y, wram_r8(t->w, c->x));
-    c->x = (uint16_t)(down ? c->x - 1 : c->x + 1);
-    c->y = (uint16_t)(down ? c->y - 1 : c->y + 1);
+// `MVP` within bank `$7E`: `count` bytes, down from `from` and `to`, each
+// one priced.
+static void move_down(TopScores* t, uint16_t from, uint16_t to,
+                      uint32_t count) {
+  for (uint32_t i = 0; i < count; i++) {
+    wram_w8(t->w, (uint16_t)(to - i), wram_r8(t->w, (uint16_t)(from - i)));
     ran(t, TOPS_MOVED);
-  } while (c->a-- != 0);
-  c->db = 0x7e;
+  }
 }
 
-static void asks(TopScores* t, int player);
+// `MVN` from low memory to bank `$7E`: `count` bytes, up.
+static void move_up(TopScores* t, uint16_t from, uint16_t to, uint32_t count) {
+  for (uint32_t i = 0; i < count; i++) {
+    wram_w8(t->w, (uint16_t)(to + i), wram_r8(t->w, (uint16_t)(from + i)));
+    ran(t, TOPS_MOVED);
+  }
+}
+
+// A row of the table, four bytes of BCD.
+static uint32_t score_at(const Wram* w, uint16_t at) {
+  return (uint32_t)wram_r16(w, at) |
+         (uint32_t)wram_r16(w, (uint16_t)(at + 2)) << 16;
+}
+
+static void asks(TopScores* t, int player, uint16_t row);
 
 // `$82:BC37`: carry set if either went in, the two banks pulled, and the
-// `RTL` is the harness's.
+// `RTL`.
 static void ends(TopScores* t) {
   PortCpu* c = t->c;
-  set_c(c, false);
-  lda(c, wram_r16(t->w, TOP_SCORES_COUNT));
   ran(t, TOPS_TAIL);
-  if (!took(t, c->a == 0)) {
-    set_c(c, true);
-    ran(t, TOPS_SEC);
-  }
+  const bool any = !took(t, wram_r16(t->w, TOP_SCORES_COUNT) == 0);
+  if (any) ran(t, TOPS_SEC);
+  set_c(c, any);
   plb(t);
   plb(t);
   ran(t, TOPS_END);
   c->pc = TOP_SCORES_RTL_PC;
+  t->k->reads = 0;
 }
 
 // `$82:BBFC`, and `$82:BC19` for the second player: is this player's score
-// at least the tenth's? The row's offset is under the stack.
-static void asks(TopScores* t, int player) {
+// at least the tenth's, the row at `row`? The high words are compared first,
+// and only when they are equal the low.
+static void asks(TopScores* t, int player, uint16_t row) {
   PortCpu* c = t->c;
   Wram* w = t->w;
   const uint16_t at = (uint16_t)(W_PLAYER_SCORE + 4 * player);
-  if (player == 1) ldx(c, pull16(w, c));
-  lda(c, wram_r16(w, (uint16_t)(at + 2)));
-  cmp16(c, c->a, wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + 2 + c->x)));
+  const uint16_t high = wram_r16(w, (uint16_t)(at + 2));
+  const uint16_t tenth_high =
+      wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + 2 + row));
   ran(t, player ? TOPS_SECOND : TOPS_FIRST);
   bool in = false;
-  if (!took(t, !carry(c))) {
+  if (!took(t, high < tenth_high)) {
     ran(t, TOPS_EQUAL);
-    if (took(t, !zero(c))) {
+    if (took(t, high != tenth_high)) {
       in = true;
     } else {
-      lda(c, wram_r16(w, at));
-      cmp16(c, c->a, wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + c->x)));
       ran(t, TOPS_LOW);
-      in = !took(t, !carry(c));
+      in = !took(t, wram_r16(w, at) <
+                        wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + row)));
     }
   }
   if (!in) {
     if (player == 0) {
-      asks(t, 1);
+      asks(t, 1, pull16(w, c));
     } else {
       PORT_COVER(top_scores_check);
       ends(t);
     }
     return;
   }
-  // `JSR $BC41`, which calls the screen with the player's table.
+  // `JSR $BC41`, which calls the screen with the player's table, the
+  // player's offset kept on the stack for the filing.
   PORT_COVER(top_scores_goes_in);
-  const uint16_t count = (uint16_t)(wram_r16(w, TOP_SCORES_COUNT) + 1);
-  wram_w16(w, TOP_SCORES_COUNT, count);
-  ldx(c, (uint16_t)(2 * player));
+  wram_w16(w, TOP_SCORES_COUNT,
+           (uint16_t)(wram_r16(w, TOP_SCORES_COUNT) + 1));
+  const uint16_t offset = (uint16_t)(2 * player);
   push16(w, c, player ? TOP_SCORES_RET_SECOND : TOP_SCORES_RET_FIRST);
   ran(t, TOPS_QUALIFIES);
-  push16(w, c, c->x);
-  ldy(c, rom_word(t->rom, TOP_SCORES_SCREENS + c->x));
-  lda(c, 0x0082);
+  push16(w, c, offset);
   ran(t, TOPS_SCREEN);
+  c->a = 0x0082;
+  c->x = offset;
+  c->y = rom_word(t->rom, TOP_SCORES_SCREENS + offset);
+  set_c(c, true);  // the score was at least the row's
+  set_nz16(c, 0x0082);
   c->pc = TOP_SCORES_SCREEN_PC;
+  t->k->reads = GO_READS_A | GO_READS_Y;
 }
 
+// `PHB : PEA $0082 : PLB`, the count cleared, and the tenth's row under the
+// first player's question.
 void top_scores_ask(Wram* w, const Rom* rom, PortCpu* c, TopScoresWork* k) {
   TopScores t = {w, rom, c, k};
   push8(w, c, c->db);
   push16(w, c, 0x0082);
   plb(&t);
   wram_w16(w, TOP_SCORES_COUNT, 0);
-  lda(c, 0x0009);
-  c->a = asl16(c, c->a);
-  c->a = asl16(c, c->a);
-  ldx(c, c->a);
-  push16(w, c, c->x);
+  push16(w, c, TOP_SCORES_LAST_ROW);
   ran(&t, TOPS_HEAD);
-  asks(&t, 0);
+  asks(&t, 0, TOP_SCORES_LAST_ROW);
 }
 
 // The first player's has the tenth's row under it, which the check pulls
@@ -245,193 +253,131 @@ bool top_scores_file_known(const Wram* w, uint16_t s) {
          wram_r16(w, (uint16_t)(s + 5)) == TOP_SCORES_LAST_ROW;
 }
 
-// `$82:BD35`: a digit of the score, in A with Z its own, put in the entry at
-// Y. A nought before any other is a space.
-static void digit(TopScores* t, uint16_t ret) {
-  PortCpu* c = t->c;
+// `$82:BD35`: a digit of the score put in the entry at `at`. A nought before
+// any other is a space; `$1E9A`'s top bit says one has been seen. Its `JSR`
+// leaves its return on the stack below.
+static void digit(TopScores* t, uint16_t value, uint16_t at, uint16_t ret) {
   Wram* w = t->w;
-  push16(w, c, ret);
-  const bool nought = zero(c);
-  if (nought) bit16(c, wram_r16(w, W_FILE_ROW));
-  if (nought && !flag(c, PORT_P_N)) {
-    lda(c, TOP_SCORES_SPACE);
+  push16(w, t->c, ret);
+  pull16(w, t->c);
+  const uint16_t seen = wram_r16(w, W_FILE_ROW);
+  uint8_t shown;
+  if (value == 0 && !(seen & 0x8000u)) {
+    shown = TOP_SCORES_SPACE;
     ran(t, TOPS_DIGIT_SPACE);
   } else {
-    set_c(c, false);
-    c->a = adc16(c, c->a, TOP_SCORES_NOUGHT);
-    // `SEC : ROR $1E9A`: a digit has been seen.
-    const uint16_t seen = wram_r16(w, W_FILE_ROW);
-    set_c(c, (seen & 1u) != 0);
-    const uint16_t now = (uint16_t)(seen >> 1 | 0x8000u);
-    wram_w16(w, W_FILE_ROW, now);
-    set_nz16(c, now);
-    ran(t, nought ? TOPS_DIGIT_NOUGHT : TOPS_DIGIT);
+    shown = (uint8_t)(value + TOP_SCORES_NOUGHT);
+    wram_w16(w, W_FILE_ROW, (uint16_t)(seen >> 1 | 0x8000u));  // `SEC : ROR`
+    ran(t, value == 0 ? TOPS_DIGIT_NOUGHT : TOPS_DIGIT);
   }
-  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + c->y), (uint8_t)c->a);
-  ldy(c, (uint16_t)(c->y + 1));
-  (void)pull16(w, c);
+  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + at), shown);
 }
 
-// The entry's blanks become spaces, and its places 6 to 13 the score.
-static void writes_score(TopScores* t) {
-  PortCpu* c = t->c;
+// The entry's blanks become spaces, and its places 6 to 13 the score. The
+// player's offset, which the screen's caller pushed, says whose; the score's
+// address comes back.
+static uint16_t writes_score(TopScores* t) {
   Wram* w = t->w;
-  // `SEP #$30`: X and Y lose their high bytes.
-  set_p(c, (uint8_t)(c->p | PORT_P_M | PORT_P_X));
-  c->y = 0;
-  set_nz8(c, 0);
-  c->a = (uint16_t)((c->a & 0xff00u) | TOP_SCORES_SPACE);
-  set_nz8(c, TOP_SCORES_SPACE);
   ran(t, TOPS_FILE_HEAD);
-  do {
-    c->x = wram_r8(w, (uint16_t)(W_CURSOR_ENTRY + c->y));
-    set_nz8(c, (uint8_t)c->x);
+  for (uint16_t at = 0;;) {
     ran(t, TOPS_BLANK_TEST);
-    if (!took(t, c->x != 0)) {
-      wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + c->y), TOP_SCORES_SPACE);
+    if (!took(t, wram_r8(w, (uint16_t)(W_CURSOR_ENTRY + at)) != 0)) {
+      wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + at), TOP_SCORES_SPACE);
       ran(t, TOPS_BLANK);
     }
-    c->y = (uint16_t)((c->y + 1) & 0xffu);
-    set_c(c, c->y >= TOP_SCORES_BLANKS);
-    set_nz8(c, (uint8_t)(c->y - TOP_SCORES_BLANKS));
+    at++;
     ran(t, TOPS_BLANK_NEXT);
-  } while (took(t, c->y != TOP_SCORES_BLANKS));
-  set_p(c, (uint8_t)(c->p & ~(PORT_P_M | PORT_P_X)));
+    if (!took(t, at != TOP_SCORES_BLANKS)) break;
+  }
 
-  // The score's last byte, the highest: the player's offset, which the
-  // screen's caller pushed, doubled.
-  lda(c, pull16(w, c));
-  c->a = asl16(c, c->a);
-  set_c(c, false);
-  c->a = adc16(c, c->a, (uint16_t)(W_PLAYER_SCORE + 3));
-  ldx(c, c->a);
-  lda(c, 0x0003);
-  wram_w16(w, W_FILE_AT, c->a);
+  // From the score's last byte, the highest, two digits a byte.
+  const uint16_t score =
+      (uint16_t)(W_PLAYER_SCORE + 2 * pull16(w, t->c));
+  wram_w16(w, W_FILE_AT, 0x0003);
   wram_w16(w, W_FILE_ROW, 0);
-  ldy(c, TOP_SCORES_DIGITS_AT);
   ran(t, TOPS_SCORE_AT);
-  uint16_t left;
-  do {
-    lda(c, wram_r16(w, c->x));
-    for (int i = 0; i < 4; i++) lsr(c);
-    lda(c, c->a & 0x000fu);
+  uint16_t to = TOP_SCORES_DIGITS_AT;
+  for (uint16_t byte = (uint16_t)(score + 3);; byte--) {
+    const uint16_t bcd = wram_r16(w, byte);
     ran(t, TOPS_HIGH);
-    digit(t, 0xbc80u);
-    lda(c, wram_r16(w, c->x) & 0x000fu);
+    digit(t, (uint16_t)((bcd >> 4) & 0x000fu), to++, 0xbc80u);
     ran(t, TOPS_LOW_NIBBLE);
-    digit(t, 0xbc89u);
-    ldx(c, (uint16_t)(c->x - 1));
-    left = (uint16_t)(wram_r16(w, W_FILE_AT) - 1);
+    digit(t, (uint16_t)(bcd & 0x000fu), to++, 0xbc89u);
+    const uint16_t left = (uint16_t)(wram_r16(w, W_FILE_AT) - 1);
     wram_w16(w, W_FILE_AT, left);
-    set_nz16(c, left);
     ran(t, TOPS_NEXT_BYTE);
-  } while (took(t, (left & 0x8000u) == 0));
+    if (!took(t, (left & 0x8000u) == 0)) break;
+  }
+  return score;
 }
 
 // Its row: up from the tenth while the score is at least the one above.
 // The rows from there down move down one, the scores and the names, and
-// the score and the entry go in.
-static void files_it(TopScores* t) {
+// the score and the entry go in. The data bank is `$7E` throughout, and
+// both are pulled at the end.
+static void files_it(TopScores* t, uint16_t score) {
   PortCpu* c = t->c;
   Wram* w = t->w;
-  ldx(c, (uint16_t)(c->x + 1));
   push8(w, c, c->db);
   push16(w, c, 0x007e);
   plb(t);
-  lda(c, 0x0009);
-  c->a = asl16(c, c->a);
-  c->a = asl16(c, c->a);
-  ldy(c, c->a);
+  int16_t above = TOP_SCORES_LAST_ROW;
   ran(t, TOPS_ROW_HEAD);
   for (;;) {
-    lda(c, wram_r16(w, (uint16_t)(c->x + 2)));
-    cmp16(c, c->a, wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + 2 + c->y)));
+    const uint32_t mine = score_at(w, score);
+    const uint16_t row = (uint16_t)(W_TOP_SCORES_SECOND + above);
     ran(t, TOPS_ROW_HIGH);
-    bool up;
-    if (took(t, zero(c))) {
-      lda(c, wram_r16(w, c->x));
-      cmp16(c, c->a, wram_r16(w, (uint16_t)(W_TOP_SCORES_SECOND + c->y)));
+    if (took(t, (mine >> 16) == wram_r16(w, (uint16_t)(row + 2))))
       ran(t, TOPS_ROW_LOW);
-    } else {
+    else
       ran(t, TOPS_ROW_HIGHER);
-    }
-    up = took(t, carry(c));
-    if (!up) {
+    if (!took(t, mine >= score_at(w, row))) {
       ran(t, TOPS_ROW_BRA);
       took(t, true);
       break;
     }
-    lda(c, c->y);
-    set_c(c, true);
-    c->a = sbc16(c, c->a, 0x0004);
-    ldy(c, c->a);
+    above -= 4;
     ran(t, TOPS_ROW_UP);
-    if (!took(t, (c->y & 0x8000u) == 0)) break;
+    if (!took(t, above >= 0)) break;
   }
+  const uint16_t row = (uint16_t)(above + 4);
+  wram_w16(w, W_FILE_AT, score);
+  wram_w16(w, W_FILE_ROW, row);
 
-  wram_w16(w, W_FILE_AT, c->x);
-  lda(c, c->y);
-  set_c(c, false);
-  c->a = adc16(c, c->a, 0x0004);
-  wram_w16(w, W_FILE_ROW, c->a);
-  const uint16_t row = c->a;
-  // The ninth's last byte, and the tenth's.
-  lda(c, 0x0008);
-  c->a = asl16(c, c->a);
-  c->a = asl16(c, c->a);
-  c->a = adc16(c, c->a, W_TOP_SCORES_SECOND);
-  c->a = adc16(c, c->a, 0x0003);
-  ldx(c, c->a);
-  set_c(c, false);
-  c->a = adc16(c, c->a, 0x0004);
-  ldy(c, c->a);
-  lda(c, 0x0009);
-  c->a = asl16(c, c->a);
-  c->a = asl16(c, c->a);
-  set_c(c, true);
-  c->a = sbc16(c, c->a, row);
+  // The scores below it down one, from the ninth's last byte to the
+  // tenth's, the tenth going.
+  const uint16_t ninth_end = (uint16_t)(W_TOP_SCORES_SECOND + 8 * 4 + 3);
   ran(t, TOPS_ROWS);
-  if (!took(t, c->a == 0)) {
+  if (!took(t, row == TOP_SCORES_LAST_ROW)) {
     PORT_COVER(top_scores_rows_move);
-    lda(c, (uint16_t)(c->a - 1));
     ran(t, TOPS_DEC);
-    moves(t, true);
+    move_down(t, ninth_end, (uint16_t)(ninth_end + 4),
+              (uint16_t)(TOP_SCORES_LAST_ROW - row));
   }
-
-  ldx(c, wram_r16(w, W_FILE_AT));
-  ldy(c, wram_r16(w, W_FILE_ROW));
-  wram_w16(w, (uint16_t)(W_TOP_SCORES_SECOND + c->y), wram_r16(w, c->x));
-  wram_w16(w, (uint16_t)(W_TOP_SCORES_SECOND + 2 + c->y),
-           wram_r16(w, (uint16_t)(c->x + 2)));
-  lda(c, 0x0009);
-  c->a = asl16(c, c->a);
-  ldx(c, c->a);
+  // The score and its row are read back from where they were kept.
+  const uint16_t from = wram_r16(w, W_FILE_AT);
+  const uint16_t into = wram_r16(w, W_FILE_ROW);
+  wram_w16(w, (uint16_t)(W_TOP_SCORES_SECOND + into), wram_r16(w, from));
+  wram_w16(w, (uint16_t)(W_TOP_SCORES_SECOND + 2 + into),
+           wram_r16(w, (uint16_t)(from + 2)));
   ran(t, TOPS_SCORE_IN);
 
-  // The names: the ninth's last byte, the tenth's, and the row's own.
-  lda(c, (uint16_t)(rom_word(t->rom, TOP_SCORES_NAME_ROWS + c->x) - 1));
-  wram_w16(w, W_FILE_AT, c->a);
-  lda(c, c->y);
-  lsr(c);
-  ldx(c, c->a);
-  lda(c, rom_word(t->rom, TOP_SCORES_NAME_ROWS + c->x));
-  wram_w16(w, W_FILE_NAME, c->a);
-  ldx(c, wram_r16(w, W_FILE_AT));
-  set_c(c, false);
-  c->a = adc16(c, c->x, TOP_SCORES_NAME_BYTES);
-  ldy(c, c->a);
-  lda(c, wram_r16(w, W_FILE_AT));
+  // The names the same, from the ninth's last byte, and the row's own. The
+  // `SBC` that measures them leaves V.
+  const uint16_t names_end =
+      (uint16_t)(rom_word(t->rom, TOP_SCORES_NAME_ROWS + 9 * 2) - 1);
+  wram_w16(w, W_FILE_AT, names_end);
+  const uint16_t name = rom_word(t->rom, TOP_SCORES_NAME_ROWS + into / 2);
+  wram_w16(w, W_FILE_NAME, name);
   set_c(c, true);
-  c->a = sbc16(c, c->a, wram_r16(w, W_FILE_NAME));
-  cmp16(c, c->a, 0xffff);
+  const uint16_t span = sbc16(c, names_end, name);
   ran(t, TOPS_NAMES);
-  if (!took(t, zero(c))) moves(t, true);
+  if (!took(t, span == 0xffffu))
+    move_down(t, names_end, (uint16_t)(names_end + TOP_SCORES_NAME_BYTES),
+              (uint32_t)span + 1);
 
-  ldx(c, W_CURSOR_ENTRY);
-  ldy(c, wram_r16(w, W_FILE_NAME));
-  lda(c, TOP_SCORES_NAME_BYTES - 1);
   ran(t, TOPS_NAME_IN);
-  moves(t, false);
+  move_up(t, W_CURSOR_ENTRY, wram_r16(w, W_FILE_NAME), TOP_SCORES_NAME_BYTES);
   plb(t);
   plb(t);
   ran(t, TOPS_FILE_END);
@@ -440,10 +386,9 @@ static void files_it(TopScores* t) {
 void top_scores_file(Wram* w, const Rom* rom, PortCpu* c, TopScoresWork* k) {
   TopScores t = {w, rom, c, k};
   PORT_COVER(top_scores_filed);
-  writes_score(&t);
-  files_it(&t);
+  files_it(&t, writes_score(&t));
   if (pull16(w, c) == TOP_SCORES_RET_FIRST) {
-    asks(&t, 1);
+    asks(&t, 1, pull16(w, c));
   } else {
     ends(&t);
   }

@@ -62,7 +62,15 @@ enum {
 
 typedef struct {
   uint16_t blocks[GO_BLOCK_COUNT];
+  // Which registers the code where it stops reads, `GO_READS_*`: its shim
+  // hands over only those.
+  uint8_t reads;
 } GameOverWork;
+
+#define GO_READS_A 0x01
+#define GO_READS_X 0x02
+#define GO_READS_Y 0x04
+#define GO_READS_AXY 0x07
 
 // name, symbol, entry, and for an ask the job, for a sprite X, and for a
 // rest the ticks. The exit is the next call or `WAI`.
@@ -200,6 +208,7 @@ enum {
 
 typedef struct {
   uint16_t runs[TOPS_RUN_COUNT];
+  uint8_t reads;  // as `GameOverWork`'s
 } TopScoresWork;
 
 // True if the stack under a filing is the one `$82:BC41` leaves: the
