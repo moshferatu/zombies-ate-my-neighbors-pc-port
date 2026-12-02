@@ -253,7 +253,14 @@ typedef struct {
   // Overflow is the ROM's at the end, which it is not after a call that
   // does not say what it left there.
   bool v_known;
+  // The registers the routine it stopped for reads, which are all it
+  // answers for.
+  uint8_t reads;
 } AntStatesWork;
+#define ANT_READS_A 0x01u
+#define ANT_READS_X 0x02u
+#define ANT_READS_Y 0x04u
+#define ANT_READS_AXY 0x07u
 
 // True if `pc` is where one of the stretches begins.
 bool ant_state_begins_at(uint32_t pc);
