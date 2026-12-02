@@ -73,6 +73,7 @@
 #include <stdint.h>
 
 #include "assets/rom.h"
+#include "port/player.h"
 #include "port/score.h"
 #include "port/wram.h"
 
@@ -623,6 +624,11 @@ typedef struct {
   uint16_t target;
   // Valid only when `target` is `PLAYER_COLLIDE_HURT`.
   uint16_t hurt[HURT_BLOCK_COUNT];
+  // For the two pickups, `$80:F87B` and `$80:F8D6`: whether the amount met its
+  // ceiling, and whether the tail call into the selector ran and what it did.
+  bool pickup_capped;
+  bool pickup_select;
+  WeaponSelectRegs select;
 } PlayerCollideWork;
 
 bool player_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,

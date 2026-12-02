@@ -430,6 +430,18 @@ typedef struct {
   // `verify` side, and the report says which.
   bool run_only;
 
+  // Draws a random number partway through, and says how far in with
+  // `cosim_draw_at`. The NMI steps the seed at `$7E:0024`, so under `run`
+  // an NMI the ROM takes before its draw changes what it draws, while the
+  // port has drawn already, at the entry. So `run` keeps WRAM and the
+  // registers as they were at the entry, and an interrupt that falls due
+  // before the draw puts them back and is taken at the entry instead; the
+  // routine runs again when the `RTI` is back there, owing only what is
+  // left of its budget. On level 25 this was the big figure rampaging: its
+  // turn away is drawn after three steps, and the NMI between them took two
+  // players apart at pass 2378.
+  bool draws_late;
+
   // --- The words this routine publishes to the NMI ---------------------------
   //
   // A ported routine runs atomically and the ROM's version does not. Where that
@@ -627,6 +639,10 @@ void cosim_commit_due(int span, int cycles);
 // way, for a routine whose queue add is not where it ends. See
 // `CosimCommitSpan::settle`.
 void cosim_commit_decide(int span, int cycles);
+
+// ...and when it first draws a random number, counted the same way, for a
+// routine with `draws_late`. See there.
+void cosim_draw_at(int cycles);
 
 // Cycles the core inserts for a DRAM refresh, once per scanline. It is the unit
 // a correct cost model's residual error comes in — see `model_refresh_exact`.

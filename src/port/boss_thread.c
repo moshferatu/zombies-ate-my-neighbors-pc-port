@@ -136,6 +136,7 @@ static uint16_t boss_y(const Boss* b) { return wram_r16(b->w, W_BOSS_Y); }
 // `JSL rng_next` at `at`.
 static uint16_t draw(Boss* b, uint16_t at) {
   RngResult r;
+  if (b->k->at_draw && b->k->draws == 0) *b->k->at_draw = *b->k;
   jsl(b, at);
   rng_next(b->w, flag(b->c, PORT_P_C), &r);
   rtl(b);

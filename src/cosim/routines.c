@@ -937,6 +937,9 @@ static int gate_cycles(const PlayerCollideWork* k, bool queue, bool fast,
   return cosim_run_cycles_dp(run, fast, dp_unaligned);
 }
 
+static int pickup_cycles(const PlayerCollideWork* k, bool weapon, bool fast,
+                         bool dp_unaligned);
+
 static bool player_cycles(const PlayerCollideWork* k, bool fast,
                           bool dp_unaligned, int* out) {
   int cycles = 0;
@@ -960,6 +963,12 @@ static bool player_cycles(const PlayerCollideWork* k, bool fast,
       break;
     case PLAYER_COLLIDE_QUEUE:
       cycles += gate_cycles(k, true, fast, dp_unaligned);
+      break;
+    case PLAYER_COLLIDE_PICKUP:
+      cycles += pickup_cycles(k, true, fast, dp_unaligned);
+      break;
+    case PLAYER_COLLIDE_ITEM:
+      cycles += pickup_cycles(k, false, fast, dp_unaligned);
       break;
     default:
       return false;
@@ -1408,6 +1417,35 @@ static int select_cycles(const WeaponSelectRegs* r, bool weapon, bool fast,
   }
   run_add(&own, &RUN_RTS, 1);
   return calls + cosim_run_cycles_dp(&own, fast, unaligned);
+}
+
+// `$80:F87B` and `$80:F8D6`, which are one routine twice and cost the same:
+// from the `PHX` to the ceiling's `BCC` not taken, with the sound's `JSL` but
+// not the sound; the ceiling's `LDA`; `STA : CLD : LDY $0E`; and the selected
+// slot's `LDA abs,Y : BPL`, which goes to an `RTS` or to the `JMP` into the
+// selector, whose own `RTS` is the pickup's.
+static const CosimRun PICKUP_HEAD = {358, 33, 1};
+static const CosimRun PICKUP_CAP = {18, 3, 0};
+static const CosimRun PICKUP_STORE = {40 + 12 + 28, 6, 1};
+static const CosimRun PICKUP_HELD = {40 + 12, 5, 0};
+static const CosimRun PICKUP_JMP = {18, 3, 0};
+
+static int pickup_cycles(const PlayerCollideWork* k, bool weapon, bool fast,
+                         bool dp_unaligned) {
+  CosimRun own = {0, 0, 0};
+  run_add(&own, &PICKUP_HEAD, 1);
+  run_add(&own, k->pickup_capped ? &PICKUP_CAP : &RUN_TAKEN, 1);
+  run_add(&own, &PICKUP_STORE, 1);
+  run_add(&own, &PICKUP_HELD, 1);
+  int calls = cosim_run_cycles(&SFX_CALLEE_RUN, fast);
+  if (k->pickup_select) {
+    run_add(&own, &PICKUP_JMP, 1);
+    calls += select_cycles(&k->select, weapon, fast, dp_unaligned);
+  } else {
+    run_add(&own, &RUN_TAKEN, 1);
+    run_add(&own, &RUN_RTS, 1);
+  }
+  return calls + cosim_run_cycles_dp(&own, fast, dp_unaligned);
 }
 
 static int terrain_enemy_cycles(const TerrainRegs* r, bool fast);
@@ -28826,10 +28864,28 @@ static bool accepts_boss_thread(const Wram* w, const CosimRegs* in) {
          wram_r16(w, (uint16_t)(in->d + BOSS_DP_PLAYER)) < 0x1f00;
 }
 
+static int boss_thread_cycles(const BossWork* k, bool fast, bool unaligned) {
+  CosimRun run = {0, 0, 0};
+  for (int i = 0; i < BOSS_RUN_COUNT; i++)
+    run_add(&run, &BOSS_RUN_COST[i], k->runs[i]);
+  run_add(&run, &RUN_TAKEN, k->taken);
+  int cycles = cosim_run_cycles_dp(&run, fast, unaligned);
+  for (int i = 0; i < k->step_count; i++)
+    cycles += boss_step_cycles(&k->steps[i], fast, unaligned);
+  for (int i = 0; i < k->draws; i++) cycles += rng_cycles(k->draw_twice[i], fast);
+  for (int i = 0; i < k->look_count; i++)
+    cycles += player_in_range_cycles(&k->looks[i], fast);
+  for (int i = 0; i < k->bearing_count; i++)
+    cycles += player_bearing_cycles(&k->bearings[i], fast);
+  if (k->sought) cycles += nearest_cycles(&k->nearest, fast);
+  return cycles;
+}
+
 static void shim_boss_thread(Wram* w, const Rom* rom, const CosimRegs* in,
                              CosimRegs* out) {
   PortCpu c;
-  BossWork k = {0};
+  BossWork k = {0}, at_draw = {0};
+  k.at_draw = &at_draw;
   cpu_from(in, &c);
   boss_thread_run(w, rom, &c, &k);
   cpu_to(&c, out);
@@ -28840,20 +28896,10 @@ static void shim_boss_thread(Wram* w, const Rom* rom, const CosimRegs* in,
 
   const bool fast = fetch_fast(in);
   const bool unaligned = (in->d & 0x00ffu) != 0;
-  CosimRun run = {0, 0, 0};
-  for (int i = 0; i < BOSS_RUN_COUNT; i++)
-    run_add(&run, &BOSS_RUN_COST[i], k.runs[i]);
-  run_add(&run, &RUN_TAKEN, k.taken);
-  int cycles = cosim_run_cycles_dp(&run, fast, unaligned);
-  for (int i = 0; i < k.step_count; i++)
-    cycles += boss_step_cycles(&k.steps[i], fast, unaligned);
-  for (int i = 0; i < k.draws; i++) cycles += rng_cycles(k.draw_twice[i], fast);
-  for (int i = 0; i < k.look_count; i++)
-    cycles += player_in_range_cycles(&k.looks[i], fast);
-  for (int i = 0; i < k.bearing_count; i++)
-    cycles += player_bearing_cycles(&k.bearings[i], fast);
-  if (k.sought) cycles += nearest_cycles(&k.nearest, fast);
-  cosim_cost(cycles);
+  cosim_cost(boss_thread_cycles(&k, fast, unaligned));
+  // The block a draw is in is counted once it has run, so this is where the
+  // block begins; a draw's `JSL` is the first instruction of most of them.
+  if (k.draws > 0) cosim_draw_at(boss_thread_cycles(&at_draw, fast, unaligned));
 }
 
 static const uint32_t BOSS_TURN_EXITS[] = {BOSS_STATE_PC, BOSS_PICTURE_PC,
@@ -39480,6 +39526,7 @@ static const CosimRoutine ROUTINES[] = {
         COSIM_EXITS(exits_),                                                 \
         .uncalled = jumped_to,                                               \
         .cycles = 100,                                                       \
+        .draws_late = true,                                                  \
         /* The deepest is a `JSR` to a `JSL player_bearing`. */              \
         .stack_bytes = 16,                                                   \
     },

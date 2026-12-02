@@ -142,6 +142,10 @@ typedef struct {
   const CosimRun* runs;
   bool fast;
   int ins_i, rep_i;
+  // A `draws_late` routine's draw, in the budget's cycles: an interrupt
+  // before it undoes the call (`burn_undo`). -1 when there is none, and once
+  // the burn has taken an interrupt.
+  int undo_at;
 } CosimBurn;
 
 // One register access the ROM made inside a call being verified: every write,
@@ -264,9 +268,30 @@ static void apu_record(void* ctx, uint8_t seq, uint8_t cmd, uint8_t param) {
 #define APU_SPIN_LIMIT 262144
 // The longest a real 65816 access takes: see `COSIM_BURN_PIECE`, below.
 #define COSIM_ACCESS_CYCLES 12
+//
+// ...except while a substituted routine's port is running. The port runs the
+// whole routine at its first cycle, so a sound made then reaches the SPC700 as
+// much as the whole routine early: a pickup's, inside a sprite pass of 130,000
+// cycles, went 125,000 early on `level25-2p`, and thirteen frames later the
+// SPC700 answered the squirt gun's sound 49,000 cycles later than it did for
+// the ROM, which was enough to run the native side past a vblank. So those are
+// held here and made by the burn (`burn_hold_apu`), as the ROM's `CPY $2143 :
+// BNE` and its three stores are made, at the end of the routine's budget.
+#define APU_HELD_MAX 8
+typedef struct {
+  uint8_t seq, cmd, param;
+} ApuHeld;
+static ApuHeld g_apu_held[APU_HELD_MAX];
+static int g_apu_held_n;
+static bool g_apu_hold;  // a port is running whose budget the burn will spend
+
 static void apu_drive(void* ctx, uint8_t seq, uint8_t cmd, uint8_t param) {
   Snes* snes = (Snes*)ctx;
   if (g_apu_dry) return;
+  if (g_apu_hold && g_apu_held_n < APU_HELD_MAX) {
+    g_apu_held[g_apu_held_n++] = (ApuHeld){seq, cmd, param};
+    return;
+  }
   // Reading through `snes_readBBus` rather than off `apu->outPorts` is what the
   // ROM's `CPY $2143` does, catch-up and all.
   for (int spun = 0;
@@ -368,6 +393,15 @@ struct CosimPriv {
   int* entry_slot;
   int* entry_next;
   uint32_t entry_mask;
+  // A `draws_late` routine's WRAM and registers at its entry, and what an
+  // undone call has already spent, owed back to it when the `RTI` is at
+  // `credit_entry` with `credit_sp`. One of each is enough: the undo is
+  // decided at the burn's first interrupt, and no other routine runs before.
+  Wram* undo;
+  Cpu undo_cpu;
+  int credit;
+  uint32_t credit_entry;
+  uint16_t credit_sp;
 };
 
 // ---------------------------------------------------------------------------
@@ -701,6 +735,7 @@ void cosim_free(Cosim* c) {
   free(c->priv->took);
   for (int i = 0; i < COSIM_MAX_DEPTH; i++) free(c->priv->burn[i].ev);
   free(c->priv->scratch);
+  free(c->priv->undo);
   free(c->priv->guard);
   free(c->priv->stale);
   free(c->priv->entry_key);
@@ -1327,6 +1362,11 @@ static int g_commit_decide[COSIM_MAX_COMMIT];
 void cosim_commit_decide(int span, int cycles) {
   if (span >= 0 && span < COSIM_MAX_COMMIT) g_commit_decide[span] = cycles;
 }
+
+// ...and when it first draws a random number. See `CosimRoutine::draws_late`.
+static int g_draw_at = -1;
+
+void cosim_draw_at(int cycles) { g_draw_at = cycles; }
 
 // Compare a reported cost against what the ROM's own instructions really took.
 // See `cosim_cost` for why a right answer here is a multiple of 40 rather than
@@ -2343,6 +2383,72 @@ static void burn_take_events(CosimBurn* b) {
   b->latched = false;
 }
 
+// The writes of the store whose poll was the last thing the burn did. A store
+// is polled before its last bus cycle, like any instruction, but an interrupt
+// that poll sees is taken after the instruction, so its writes are made first:
+// taking it before them put a byte of the boot upload on `$2140` 5,334 cycles
+// late, and the SPC700 stayed out of step for the rest of the run. A 16-bit
+// store's poll is between its two writes, so it is made again there.
+static void burn_store_writes(Cosim* c, CosimBurn* b) {
+  while (b->polled && b->ev_i < b->ev_n) {
+    const CosimHwEvent* e = &b->ev[b->ev_i];
+    if (e->kind != COSIM_HW_WRITE || e->at + b->shift - b->spent > 0) return;
+    const bool wide = b->ev_i + 1 < b->ev_n &&
+                      b->ev[b->ev_i + 1].kind == COSIM_HW_WRITE &&
+                      b->ev[b->ev_i + 1].at == e->at + e->len &&
+                      b->ev[b->ev_i + 1].addr == (uint16_t)(e->addr + 1);
+    burn_event(c, b);
+    if (wide) b->latched = interrupt_due(c->snes);
+  }
+}
+
+// An interrupt falls due before a `draws_late` routine's draw. Put WRAM and
+// the registers back as they were at the entry and take it there, with the
+// burn gone: the routine runs again when the `RTI` is back, and draws after
+// the NMI has stepped the seed, as the ROM does. Only while nothing of the
+// burn's has reached the hardware or been published.
+static bool burn_undo(Cosim* c, CosimBurn* b) {
+  if (b->undo_at < 0 || b->spent >= b->undo_at || b->ev_i > 0 || b->wstep)
+    return false;
+  for (int i = 0; i < b->commit.count; i++)
+    if (b->commit.sent[i]) return false;
+  CosimPriv* p = c->priv;
+  Cpu* cpu = c->snes->cpu;
+  const Cpu* was = &p->undo_cpu;
+  memcpy(c->snes->ram, p->undo, sizeof(Wram));
+  cpu->a = was->a;
+  cpu->x = was->x;
+  cpu->y = was->y;
+  cpu->sp = was->sp;
+  cpu->pc = was->pc;
+  cpu->dp = was->dp;
+  cpu->k = was->k;
+  cpu->db = was->db;
+  cpu->c = was->c;
+  cpu->z = was->z;
+  cpu->v = was->v;
+  cpu->n = was->n;
+  cpu->i = was->i;
+  cpu->d = was->d;
+  cpu->xf = was->xf;
+  cpu->mf = was->mf;
+  cpu->e = was->e;
+  // The interrupt's frame is below the entry's stack, where the ROM's is
+  // below whatever the routine had pushed by then: dead either way.
+  if (p->stale)
+    for (int i = 0; i < 2 * COSIM_IRQ_STACK_BYTES; i++) {
+      const uint32_t off = (uint16_t)(cpu->sp - i);
+      if (off < WRAM_SIZE) p->stale[off] = 1;
+    }
+  p->credit = b->spent;
+  p->credit_entry = b->entry;
+  p->credit_sp = cpu->sp;
+  p->burn_depth--;
+  cpu->intWanted = true;
+  core_step(c);
+  return true;
+}
+
 static bool burn_spend(Cosim* c) {
   CosimBurn* b = &c->priv->burn[c->priv->burn_depth - 1];
   const uint64_t before = c->snes->cycles;
@@ -2350,8 +2456,11 @@ static bool burn_spend(Cosim* c) {
   const bool vblank = c->snes->inVblank;
   uint64_t waited = 0;
   commit_publish_due(c, &b->commit, b->spent);
-  while ((b->left > 0 || b->wstep) && !burn_interrupt(c, b) &&
-         c->snes->frames == frame && c->snes->inVblank == vblank) {
+  for (;;) {
+    burn_store_writes(c, b);
+    if (!((b->left > 0 || b->wstep) && !burn_interrupt(c, b) &&
+          c->snes->frames == frame && c->snes->inVblank == vblank))
+      break;
     if (b->wstep) {
       waited += burn_wait(c, b);
       continue;
@@ -2390,6 +2499,8 @@ static bool burn_spend(Cosim* c) {
     if (burn_interrupt(c, b)) {
       b->polled = false;
       c->work.burns_parked++;
+      if (burn_undo(c, b)) return false;
+      b->undo_at = -1;
       if (b->jump) burn_stack_for_interrupt(c, b);
       c->snes->cpu->intWanted = true;
       core_step(c);  // taken from the entry instruction
@@ -2410,12 +2521,70 @@ static bool burn_spend(Cosim* c) {
   return true;
 }
 
+// Put an event among the burn's own, in the order of their cycles.
+static void burn_event_insert(CosimBurn* b, const CosimHwEvent* e) {
+  hw_event_add(&b->ev, &b->ev_n, &b->ev_cap, e);
+  for (int i = b->ev_n - 1; i > b->ev_i && b->ev[i - 1].at > b->ev[i].at; i--) {
+    const CosimHwEvent t = b->ev[i - 1];
+    b->ev[i - 1] = b->ev[i];
+    b->ev[i] = t;
+  }
+}
+
+// The sounds the port asked for while it ran (`apu_drive`), as the ROM makes
+// each: `CPY $2143 : BNE` until the SPC700 has the last one, then `STX $2142 :
+// STA $2141 : INY : STY $2143`.
+//
+// The last is put where `apu_play_sfx` puts it, as though it were the end of
+// the routine: its `CPY` 232 cycles before the `RTL` (`STY $1E : REP #$30 :
+// RTS : PLD`). That is exact for `apu_play_sfx` itself, which is most of
+// them, and it has to be: the SPC700 answers on its own clock, and a command
+// that reaches it some hundreds of cycles out can be answered a frame out
+// several sounds later. For a sound inside a larger routine it is where the
+// routine's own cost model says nothing yet, and the end is the nearer guess
+// by far: the pickup in a sprite pass is 5,400 cycles from its end, and
+// 125,000 from its start.
+#define APU_SFX_AFTER_CPY 232  // and 21 fetches of it, at 2 more each slow
+static void burn_hold_apu(Cosim* c, CosimBurn* b) {
+  const int n = g_apu_held_n;
+  g_apu_held_n = 0;
+  if (n == 0) return;
+  const int fetch = c->snes->fastMem ? 6 : 8;
+  const int access = hw_access_cycles(APU_PORT_SEQ);
+  // `CPY abs` is three fetches and its read, the `BNE` that falls through two
+  // fetches; each store is three fetches and its write; `INY` a fetch and an
+  // idle.
+  const int wait = 3 * fetch + access + 2 * fetch;
+  const int store = 3 * fetch + access;
+  const int one = wait + store + store + fetch + 6 + store;
+  const int after = APU_SFX_AFTER_CPY + (fetch - 6) * 21;
+  int at = b->left - after - (n - 1) * one;
+  if (at < 0) at = 0;
+  for (int i = 0; i < n; i++) {
+    const ApuHeld* h = &g_apu_held[i];
+    const int cmd_at = at + wait + 3 * fetch;
+    const int param_at = cmd_at + access + 3 * fetch;
+    const int seq_at = param_at + access + fetch + 6 + 3 * fetch;
+    const CosimHwEvent ev[4] = {
+        {at, APU_PORT_SEQ, h->seq, COSIM_HW_WAIT8, (uint8_t)access,
+         (uint8_t)(3 * fetch), (uint8_t)(2 * fetch)},
+        {cmd_at, APU_PORT_CMD, h->cmd, COSIM_HW_WRITE, (uint8_t)access, 0, 0},
+        {param_at, APU_PORT_PARAM, h->param, COSIM_HW_WRITE, (uint8_t)access, 0,
+         0},
+        {seq_at, APU_PORT_SEQ, (uint8_t)(h->seq + 1), COSIM_HW_WRITE,
+         (uint8_t)access, 0, 0},
+    };
+    for (int j = 0; j < 4; j++) burn_event_insert(b, &ev[j]);
+    at += one;
+  }
+}
+
 // Owe a substituted call its cycles, and start paying.
 //
 // Nothing is deferred in the common case: a budget that reaches neither an
 // interrupt nor a video boundary is spent here in full.
 static void burn_begin(Cosim* c, const CosimRoutine* r, const CosimRegs* out,
-                       CosimCommit* commit) {
+                       CosimCommit* commit, int credit) {
   const bool jump = r->exit_count > 0;
   const CosimTail tail = jump ? COSIM_TAIL_NONE : COSIM_TAIL_RETURN;
   if (jump) jump_publish(c, out);
@@ -2424,6 +2593,12 @@ static void burn_begin(Cosim* c, const CosimRoutine* r, const CosimRegs* out,
     // wrong only in the way the old behaviour was wrong, which beats losing the
     // cycles altogether.
     cycles_burn_now(c, r, tail);
+    // ...and its sounds made now, after it, rather than lost.
+    const int held = g_apu_held_n;
+    g_apu_held_n = 0;
+    for (int i = 0; i < held; i++)
+      apu_drive(c->snes, g_apu_held[i].seq, g_apu_held[i].cmd,
+                g_apu_held[i].param);
     commit_publish(c, commit);
     if (jump) jump_go(c, out);
     else native_return(c, r, out);
@@ -2437,6 +2612,7 @@ static void burn_begin(Cosim* c, const CosimRoutine* r, const CosimRegs* out,
   b->jump = jump;
   burn_take_events(b);
   burn_plan(c, r, tail, &b->left, &b->piece);
+  burn_hold_apu(c, b);
   // A slot table's search, where the shim did not name it: `settle` before
   // the budget runs out.
   for (int i = 0; i < b->commit.count; i++)
@@ -2444,6 +2620,12 @@ static void burn_begin(Cosim* c, const CosimRoutine* r, const CosimRegs* out,
       const int at = b->left - b->commit.span[i].settle;
       b->commit.decide[i] = at > 0 ? at : 0;
     }
+  b->undo_at = r->draws_late ? g_draw_at : -1;
+  // An undone call's second run: what the first spent is spent.
+  if (credit > 0) {
+    b->spent = credit;
+    b->left = b->left > credit ? b->left - credit : 0;
+  }
   burn_spend(c);
 }
 
@@ -2586,9 +2768,25 @@ static bool run_native(Cosim* c, int index, const CosimRoutine* r, CosimStat* s)
   // absurd depth, and then the ROM makes them itself.
   if (r->hw && c->priv->burn_depth >= COSIM_MAX_DEPTH) return false;
 
+  // An undone call come back to its entry is the same call, run again.
+  CosimPriv* p = c->priv;
+  // The interrupt's own calls in between leave it alone.
+  int credit = 0;
+  if (p->credit > 0 && p->credit_entry == r->entry) {
+    if (p->credit_sp == snes->cpu->sp) credit = p->credit;
+    p->credit = 0;
+  }
+
   // Before the port runs: leaving it may make the next call.
-  call_served(c);
+  if (!credit) call_served(c);
   port_runs(c, r);
+
+  if (r->draws_late) {
+    if (!p->undo) p->undo = (Wram*)malloc(sizeof(Wram));
+    memcpy(p->undo, snes->ram, sizeof(Wram));
+    p->undo_cpu = *snes->cpu;
+  }
+  g_draw_at = -1;
 
   CosimRegs in, out;
   regs_capture(snes, &in);
@@ -2597,7 +2795,10 @@ static bool run_native(Cosim* c, int index, const CosimRoutine* r, CosimStat* s)
   g_hw_n = 0;
   CosimCommit commit;
   commit_capture(c, r, &commit);
+  g_apu_hold = true;
+  g_apu_held_n = 0;
   r->run((Wram*)snes->ram, &c->rom, &in, &out);
+  g_apu_hold = false;
   commit_hold(c, &commit);
   if (r->exit_count > 0 && c->profile)
     cosim_profile_exit(c->profile, r->entry, out.pc, (int)out.s - (int)in.s);
@@ -2605,8 +2806,9 @@ static bool run_native(Cosim* c, int index, const CosimRoutine* r, CosimStat* s)
   // Stand in for the work the ROM's instructions would have done, and return
   // when it is paid for. Usually that is here and now; a budget an interrupt
   // falls due inside is parked and finished by the loop. See `CosimBurn`.
-  burn_begin(c, r, &out, &commit);
+  burn_begin(c, r, &out, &commit, credit);
 
+  if (credit) return true;
   s->calls++;
   s->checked++;
   s->passed++;

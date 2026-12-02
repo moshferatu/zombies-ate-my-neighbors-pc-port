@@ -152,7 +152,7 @@ static void player_sfx(Wram* w, uint16_t dp, ActorHandlerRegs* r) {
 // added with `SED` on, so behind the sound effect there was real arithmetic
 // that no movie could diff.
 static void player_pickup(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
-                          ActorHandlerRegs* r) {
+                          ActorHandlerRegs* r, PlayerCollideWork* work) {
   // `PHX : LDA #$000E : JSL apu_play_sfx : PLA`. Nothing the sound leaves in a
   // register survives — the `PLA`, the `TAX` and the `TAY` below overwrite all
   // three — so only its WRAM effect matters here.
@@ -206,6 +206,7 @@ static void player_pickup(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
   // near $0999 — this one wants a long session rather than a route.
   if (sum >= PICKUP_MAX) {
     PORT_COVER(pickup_capped);
+    work->pickup_capped = true;
     sum = PICKUP_MAX;
   }
   wram_w16(w, at, sum);
@@ -223,6 +224,8 @@ static void player_pickup(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
     PORT_COVER(pickup_autoselect);
     WeaponSelectRegs sel;
     weapon_select_next(w, rom, dp, &sel);
+    work->pickup_select = true;
+    work->select = sel;
     r->a = sel.a;
     r->x = sel.x;
     r->y = sel.y;
@@ -255,7 +258,8 @@ static void player_pickup(Wram* w, const Rom* rom, uint16_t dp, uint16_t index,
 //
 // `index` is the collision id already doubled, exactly as next door.
 static void player_item_pickup(Wram* w, const Rom* rom, uint16_t dp,
-                               uint16_t index, ActorHandlerRegs* r) {
+                               uint16_t index, ActorHandlerRegs* r,
+                               PlayerCollideWork* work) {
   // `PHX : LDA #$000E : JSL apu_play_sfx : PLA`, and it is the same sound id as
   // the weapon pickup's — so the two are indistinguishable by ear as well as by
   // listing.
@@ -292,6 +296,7 @@ static void player_item_pickup(Wram* w, const Rom* rom, uint16_t dp,
   // the decimal flag.
   if (sum >= ITEM_MAX) {
     PORT_COVER(item_pickup_capped);
+    work->pickup_capped = true;
     sum = ITEM_MAX;
   }
   wram_w16(w, at, sum);
@@ -306,6 +311,8 @@ static void player_item_pickup(Wram* w, const Rom* rom, uint16_t dp,
     PORT_COVER(item_autoselect);
     WeaponSelectRegs sel;
     item_select_next(w, rom, dp, &sel);
+    work->pickup_select = true;
+    work->select = sel;
     r->a = sel.a;
     r->x = sel.x;
     r->y = sel.y;
@@ -501,11 +508,11 @@ bool player_collide_counted(Wram* w, const Rom* rom, uint16_t dp, uint16_t arg,
       break;
     case PLAYER_COLLIDE_PICKUP:
       PORT_COVER(player_pickup_entry);
-      player_pickup(w, rom, dp, index, r);
+      player_pickup(w, rom, dp, index, r, work);
       break;
     case PLAYER_COLLIDE_ITEM:
       PORT_COVER(player_item_entry);
-      player_item_pickup(w, rom, dp, index, r);
+      player_item_pickup(w, rom, dp, index, r, work);
       break;
     case PLAYER_COLLIDE_SPAWN_0: {
       // `$80:FA26`'s tail: `LDX $0E : INC $1FF0,X`, and nothing bounds it.

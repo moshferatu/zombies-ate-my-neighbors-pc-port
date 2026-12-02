@@ -515,7 +515,7 @@ typedef enum {
 #define BOSS_MAX_BEARINGS 2
 
 // What a stretch did, for the harness to price.
-typedef struct {
+typedef struct BossWork {
   uint16_t runs[BOSS_RUN_COUNT];
   uint16_t taken;  // branches taken
   BossStepWork steps[BOSS_MAX_STEPS];
@@ -531,6 +531,10 @@ typedef struct {
   // Overflow is the ROM's at the end, which it is not after a call that
   // does not say what it left there.
   bool v_known;
+  // If set, what it had done when it first drew a random number, so the
+  // harness can say how far in the draw is. The NMI steps the seed, so an
+  // NMI before the draw changes what is drawn.
+  struct BossWork* at_draw;
 } BossWork;
 
 // True if `pc` is where one of the stretches begins.
