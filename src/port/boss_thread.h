@@ -535,7 +535,15 @@ typedef struct BossWork {
   // harness can say how far in the draw is. The NMI steps the seed, so an
   // NMI before the draw changes what is drawn.
   struct BossWork* at_draw;
+  // The registers the routine it stopped for reads, which are all it answers
+  // for.
+  uint8_t reads;
 } BossWork;
+
+#define BOSS_READS_A 0x01u
+#define BOSS_READS_X 0x02u
+#define BOSS_READS_Y 0x04u
+#define BOSS_READS_AXY 0x07u
 
 // True if `pc` is where one of the stretches begins.
 bool boss_thread_begins_at(uint32_t pc);

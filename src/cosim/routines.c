@@ -28889,6 +28889,9 @@ static void shim_boss_thread(Wram* w, const Rom* rom, const CosimRegs* in,
   cpu_from(in, &c);
   boss_thread_run(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = (uint8_t)((k.reads & BOSS_READS_A ? COSIM_REG_A : 0) |
+                        (k.reads & BOSS_READS_X ? COSIM_REG_X : 0) |
+                        (k.reads & BOSS_READS_Y ? COSIM_REG_Y : 0));
   if (!k.v_known) {
     out->flags &= ~COSIM_FLAG_V;
     out->p_keep = PORT_P_V;
