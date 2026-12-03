@@ -116,8 +116,15 @@ enum {
   RD_BLOCK_COUNT
 };
 
+// Which of A, X and Y the code where a stretch stops reads.
+#define RADAR_READS_A 0x01u
+#define RADAR_READS_X 0x02u
+#define RADAR_READS_Y 0x04u
+#define RADAR_READS_AXY 0x07u
+
 typedef struct {
   uint16_t blocks[RD_BLOCK_COUNT];
+  uint8_t reads;  // `RADAR_READS_*`
 } RadarWork;
 
 // The player's number is one of the two, and the square's record and the

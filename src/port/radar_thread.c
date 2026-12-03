@@ -15,9 +15,10 @@ static void set_field(Wram* w, uint16_t page, uint16_t at, uint16_t v) {
   wram_w16(w, (uint16_t)(page + at), v);
 }
 
-static void lda(PortCpu* c, uint16_t v) {
-  c->a = v;
-  set_nz16(c, v);
+// Where the stretch stops, and which of A, X and Y the code there reads.
+static void stop(PortCpu* c, RadarWork* k, uint32_t pc, uint8_t reads) {
+  c->pc = pc;
+  k->reads = reads;
 }
 
 bool radar_frame_supported(const Wram* w, uint16_t page) {
@@ -67,33 +68,37 @@ static uint16_t place(PortCpu* c, uint16_t middle, uint16_t by, bool plus,
   return sbc16(c, middle, by);
 }
 
+// `$82:D8F6`: two ticks to the next frame.
 static void doze(PortCpu* c, RadarWork* k) {
-  lda(c, RADAR_YIELD_TICKS);
+  c->a = RADAR_YIELD_TICKS;
+  set_nz16(c, c->a);
   k->blocks[RD_YIELD]++;
-  c->pc = RADAR_YIELD_PC;
+  stop(c, k, RADAR_YIELD_PC, RADAR_READS_A);
 }
 
 static void search(Wram* w, PortCpu* c, RadarWork* k);
 
 void radar_frame(Wram* w, PortCpu* c, RadarWork* k) {
   const uint16_t page = c->d;
-  c->x = field(w, page, RADAR_DP_PLAYER);
-  lda(c, wram_r16(w, (uint16_t)(W_RADAR_UP + c->x)));
+  const uint16_t up =
+      wram_r16(w, (uint16_t)(W_RADAR_UP + field(w, page, RADAR_DP_PLAYER)));
   k->blocks[RD_HEAD]++;
-  if (c->a == 0) {
+  if (up == 0) {
     PORT_COVER(radar_went_down);
+    set_nz16(c, 0);
     k->blocks[RD_DOWN]++;
-    c->pc = RADAR_DOWN_PC;
+    stop(c, k, RADAR_DOWN_PC, 0);
     return;
   }
   k->blocks[RD_TAKEN]++;
 
-  lda(c, wram_r16(w, W_RADAR_NEIGHBOURS_LEFT));
-  cmp16(c, c->a, field(w, page, RADAR_DP_LEFT));
+  const uint16_t left = wram_r16(w, W_RADAR_NEIGHBOURS_LEFT);
+  cmp16(c, left, field(w, page, RADAR_DP_LEFT));
   k->blocks[RD_SAME]++;
-  if (c->a != field(w, page, RADAR_DP_LEFT)) {
+  if (left != field(w, page, RADAR_DP_LEFT)) {
     PORT_COVER(radar_recount);
-    c->pc = RADAR_RECOUNT_PC;
+    c->a = left;
+    stop(c, k, RADAR_RECOUNT_PC, RADAR_READS_A);
     return;
   }
   k->blocks[RD_TAKEN]++;
@@ -104,22 +109,19 @@ void radar_frame(Wram* w, PortCpu* c, RadarWork* k) {
 // `$82:D913`: the next neighbour near enough, and the square put there.
 static void search(Wram* w, PortCpu* c, RadarWork* k) {
   const uint16_t page = c->d;
-  lda(c, wram_r16(w, W_VICTIM_COUNT));
-  set_field(w, page, RADAR_DP_TRIES, c->a);
+  set_field(w, page, RADAR_DP_TRIES, wram_r16(w, W_VICTIM_COUNT));
   k->blocks[RD_COUNT]++;
 
   for (;;) {
     const uint16_t tries = (uint16_t)(field(w, page, RADAR_DP_TRIES) - 1);
     set_field(w, page, RADAR_DP_TRIES, tries);
-    set_nz16(c, tries);
     k->blocks[RD_TRY]++;
     if (tries & 0x8000u) {
       // Round the whole list and none near: off the screen with it.
       PORT_COVER(radar_none_near);
-      c->y = field(w, page, RADAR_DP_SQUARE);
-      lda(c, RADAR_NOWHERE);
-      wram_w16(w, (uint16_t)(c->y + ACTOR_X), RADAR_NOWHERE);
-      wram_w16(w, (uint16_t)(c->y + ACTOR_Y), RADAR_NOWHERE);
+      const uint16_t square = field(w, page, RADAR_DP_SQUARE);
+      wram_w16(w, (uint16_t)(square + ACTOR_X), RADAR_NOWHERE);
+      wram_w16(w, (uint16_t)(square + ACTOR_Y), RADAR_NOWHERE);
       k->blocks[RD_NONE]++;
       k->blocks[RD_TAKEN]++;  // its `BRA`
       break;
@@ -144,55 +146,63 @@ static void search(Wram* w, PortCpu* c, RadarWork* k) {
       }
     }
     set_field(w, page, RADAR_DP_SHOWN, shown);
-    c->x = (uint16_t)(shown - 1);
-    lda(c, wram_r16(w, (uint32_t)W_VICTIM_SPAWNED + c->x) &
-               RADAR_NEIGHBOUR_GONE);
+    const uint16_t which = (uint16_t)(shown - 1);
     k->blocks[RD_FLAG]++;
-    if (c->a != 0) {
+    if (wram_r16(w, (uint32_t)W_VICTIM_SPAWNED + which) &
+        RADAR_NEIGHBOUR_GONE) {
       PORT_COVER(radar_skipped_gone);
       k->blocks[RD_TAKEN]++;
       continue;
     }
 
-    c->x = (uint16_t)(c->x << 2);
+    // How far the neighbour is from the player, each way. The ROM reads the
+    // player's record after each store to the page, so it is read here so.
+    const uint16_t at = (uint16_t)(which << 2);
     set_field(w, page, RADAR_DP_RIGHT, 0);
     set_field(w, page, RADAR_DP_BELOW, 0);
-    c->y = wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD +
-                                  field(w, page, RADAR_DP_PLAYER)));
+    const uint16_t player =
+        wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD +
+                               field(w, page, RADAR_DP_PLAYER)));
     bool right, below;
     k->blocks[RD_DX]++;
-    c->a = apart(c, wram_r16(w, (uint16_t)(c->y + ACTOR_X)),
-                 wram_r16(w, (uint32_t)W_VICTIM_X + c->x), &right, k);
+    const uint16_t across =
+        apart(c, wram_r16(w, (uint16_t)(player + ACTOR_X)),
+              wram_r16(w, (uint32_t)W_VICTIM_X + at), &right, k);
     if (right) set_field(w, page, RADAR_DP_RIGHT, 1);
-    if (c->a >= RADAR_REACH) {
+    if (across >= RADAR_REACH) {
       PORT_COVER(radar_skipped_far_x);
       k->blocks[RD_TAKEN]++;
       continue;
     }
-    c->a = sixteenth(c, c->a);
-    set_field(w, page, RADAR_DP_ACROSS, c->a);
+    set_field(w, page, RADAR_DP_ACROSS, sixteenth(c, across));
     k->blocks[RD_DY]++;
-    c->a = apart(c, wram_r16(w, (uint16_t)(c->y + ACTOR_Y)),
-                 wram_r16(w, (uint32_t)W_VICTIM_Y + c->x), &below, k);
+    const uint16_t down =
+        apart(c, wram_r16(w, (uint16_t)(player + ACTOR_Y)),
+              wram_r16(w, (uint32_t)W_VICTIM_Y + at), &below, k);
     if (below) set_field(w, page, RADAR_DP_BELOW, 1);
-    if (c->a >= RADAR_REACH) {
+    if (down >= RADAR_REACH) {
       PORT_COVER(radar_skipped_far_y);
       k->blocks[RD_TAKEN]++;
       continue;
     }
-    c->a = sixteenth(c, c->a);
-    set_field(w, page, RADAR_DP_DOWN, c->a);
+    set_field(w, page, RADAR_DP_DOWN, sixteenth(c, down));
     k->blocks[RD_PUT_HEAD]++;
 
+    // The square, that far from the panel's middle. Each side is read back
+    // from the page, as the ROM does after its stores.
     PORT_COVER(radar_shown);
-    c->a = place(c, field(w, page, RADAR_DP_MIDDLE_X),
-                 field(w, page, RADAR_DP_ACROSS), right, k);
-    c->y = field(w, page, RADAR_DP_SQUARE);
-    wram_w16(w, (uint16_t)(c->y + ACTOR_X), c->a);
+    const uint16_t x =
+        place(c, field(w, page, RADAR_DP_MIDDLE_X),
+              field(w, page, RADAR_DP_ACROSS),
+              field(w, page, RADAR_DP_RIGHT) != 0, k);
+    const uint16_t square = field(w, page, RADAR_DP_SQUARE);
+    wram_w16(w, (uint16_t)(square + ACTOR_X), x);
     k->blocks[RD_PUT_MID]++;
-    c->a = place(c, field(w, page, RADAR_DP_MIDDLE_Y),
-                 field(w, page, RADAR_DP_DOWN), below, k);
-    wram_w16(w, (uint16_t)(c->y + ACTOR_Y), c->a);
+    const uint16_t y =
+        place(c, field(w, page, RADAR_DP_MIDDLE_Y),
+              field(w, page, RADAR_DP_DOWN),
+              field(w, page, RADAR_DP_BELOW) != 0, k);
+    wram_w16(w, (uint16_t)(square + ACTOR_Y), y);
     k->blocks[RD_PUT_TAIL]++;
     break;
   }
@@ -235,25 +245,23 @@ bool radar_needs_met(const Wram* w, RadarNeeds needs, const PortCpu* c) {
 // turns, a tick each, so the second to go up waits one if it has to.
 void radar_begin(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
-  const uint16_t page = c->d;
-  const uint16_t number = field(w, page, RADAR_DP_NUMBER);
-  c->a = asl16(c, number);
-  c->x = c->a;
-  const uint16_t up = (uint16_t)(wram_r16(w, (uint16_t)(W_RADAR_UP + c->x)) + 1);
-  wram_w16(w, (uint16_t)(W_RADAR_UP + c->x), up);
-  lda(c, wram_r16(w, W_SCHED_TICK) & 0x0001u);
-  cmp16(c, c->a, number);
+  const uint16_t number = field(w, c->d, RADAR_DP_NUMBER);
+  const uint16_t up = (uint16_t)(W_RADAR_UP + (number << 1));
+  wram_w16(w, up, (uint16_t)(wram_r16(w, up) + 1));
+  const uint16_t turn = wram_r16(w, W_SCHED_TICK) & 0x0001u;
+  cmp16(c, turn, number);
   k->blocks[RD_BEGIN]++;
-  if (c->a == number) {
+  if (turn == number) {
     PORT_COVER(radar_begin_in_step);
     k->blocks[RD_TAKEN]++;
-    c->pc = RADAR_DRAW_PC;
+    stop(c, k, RADAR_DRAW_PC, 0);
     return;
   }
   PORT_COVER(radar_begin_waited);
-  lda(c, 0x0001);
+  c->a = 0x0001;
+  set_nz16(c, c->a);
   k->blocks[RD_BEGIN_TICK]++;
-  c->pc = RADAR_BEGIN_YIELD_PC;
+  stop(c, k, RADAR_BEGIN_YIELD_PC, RADAR_READS_A);
 }
 
 // `$82:D8F6`: the panel is up, and two ticks to the first frame.
@@ -268,7 +276,7 @@ void radar_count_changed(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
   set_field(w, c->d, RADAR_DP_LEFT, c->a);
   k->blocks[RD_CHANGED]++;
-  c->pc = 0x82d910u;
+  stop(c, k, 0x82d910u, 0);
 }
 
 // `$82:D913`: the rest of the frame, once the count's job is asked for.
@@ -278,26 +286,30 @@ void radar_recounted(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
 }
 
 // `$82:D9B4`: the radar is down. The player's channel is turned off first.
+// X, the player, comes back from the queueing to `$82:D9C3`'s `TXA`.
 void radar_lower(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
-  c->x = field(w, c->d, RADAR_DP_PLAYER);
-  lda(c, table(w, rom, RADAR_CHANNELS + c->x) ^
-             wram_r16(w, W_HDMA_CHANNELS));
-  wram_w16(w, W_HDMA_CHANNELS, c->a);
+  const uint16_t player = field(w, c->d, RADAR_DP_PLAYER);
+  const uint16_t channels =
+      table(w, rom, RADAR_CHANNELS + player) ^ wram_r16(w, W_HDMA_CHANNELS);
+  wram_w16(w, W_HDMA_CHANNELS, channels);
+  c->x = player;
+  set_nz16(c, channels);
   k->blocks[RD_LOWER]++;
-  c->pc = 0x82d9bfu;
+  stop(c, k, 0x82d9bfu, RADAR_READS_X);
 }
 
-// `$82:D9C3`: ...then the blank picture where the panel was...
+// `$82:D9C3`: ...then the blank picture where the panel was. Its `TXA : ASL`
+// leaves only the carry, X's top bit.
 void radar_blank_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
-  c->a = asl16(c, c->x);
+  set_c(c, (c->x & 0x8000u) != 0);
   push16(w, c, RADAR_BANK);
-  lda(c, RADAR_BLANK);
+  c->a = RADAR_BLANK;
   c->x = field(w, c->d, RADAR_DP_COLUMN);
   c->y = field(w, c->d, RADAR_DP_ROW);
   set_nz16(c, c->y);
   k->blocks[RD_BLANK_ASK]++;
-  c->pc = 0x82d9d1u;
+  stop(c, k, 0x82d9d1u, RADAR_READS_AXY);
 }
 
 // `$82:D9D5`: ...and the square's record is given back, by a jump to
@@ -305,56 +317,52 @@ void radar_blank_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
 void radar_gone(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
   pull16(w, c);
-  lda(c, field(w, c->d, RADAR_DP_SQUARE));
+  c->a = field(w, c->d, RADAR_DP_SQUARE);
+  set_nz16(c, c->a);
   k->blocks[RD_GONE]++;
-  c->pc = ACTOR_SLOT_FREE_ENTRY;
+  stop(c, k, ACTOR_SLOT_FREE_ENTRY, RADAR_READS_A);
 }
 
 // `$82:D9DC`: the player's own job for the count under the panel.
 void radar_count_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
-  lda(c, field(w, c->d, RADAR_DP_NUMBER));
   k->blocks[RD_COUNT_HEAD]++;
-  if (c->a != 0) {
+  uint32_t pc;
+  if (field(w, c->d, RADAR_DP_NUMBER) != 0) {
     PORT_COVER(radar_count_second);
     k->blocks[RD_TAKEN]++;
-    lda(c, (uint16_t)RADAR_COUNT_JOB_B_PC);
-    c->pc = RADAR_COUNT_SECOND_PC;
+    c->a = (uint16_t)RADAR_COUNT_JOB_B_PC;
+    pc = RADAR_COUNT_SECOND_PC;
   } else {
     PORT_COVER(radar_count_first);
-    lda(c, (uint16_t)RADAR_COUNT_JOB_PC);
-    c->pc = RADAR_COUNT_FIRST_PC;
+    c->a = (uint16_t)RADAR_COUNT_JOB_PC;
+    pc = RADAR_COUNT_FIRST_PC;
   }
   c->y = RADAR_BANK;
   set_nz16(c, c->y);
   k->blocks[RD_COUNT_ASK]++;
+  stop(c, k, pc, RADAR_READS_A | RADAR_READS_Y);
 }
 
 // `$82:D9F6`: the panel going up. The player's record is kept, and the
-// panel's picture asked for at the thread's column and row.
+// panel's picture asked for at the thread's column and row. The entry's
+// offset goes on the stack, and the picture's bank under its address.
 void radar_panel_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   const uint16_t page = c->d;
-  c->a = asl16(c, field(w, page, RADAR_DP_NUMBER));
-  set_field(w, page, RADAR_DP_PLAYER, c->a);
-  c->x = c->a;
+  const uint16_t player = (uint16_t)(field(w, page, RADAR_DP_NUMBER) << 1);
+  set_field(w, page, RADAR_DP_PLAYER, player);
   set_field(w, page, RADAR_DP_RECORD,
-            wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD + c->x)));
-  c->a = asl16(c, c->x);
-  push16(w, c, c->a);
-  c->y = c->a;
-  push16(w, c, table(w, rom, RADAR_PICTURES + 2 + c->y));
-  lda(c, table(w, rom, RADAR_PICTURES + c->y));
+            wram_r16(w, (uint16_t)(W_PLAYER_A_RECORD + player)));
+  const uint16_t entry = (uint16_t)(player << 1);
+  set_c(c, (player & 0x8000u) != 0);  // the second `ASL`'s
+  push16(w, c, entry);
+  push16(w, c, table(w, rom, RADAR_PICTURES + 2 + entry));
+  c->a = table(w, rom, RADAR_PICTURES + entry);
   c->x = field(w, page, RADAR_DP_COLUMN);
   c->y = field(w, page, RADAR_DP_ROW);
   set_nz16(c, c->y);
   k->blocks[RD_PANEL_ASK]++;
-  c->pc = 0x82da10u;
-}
-
-// `ASL` three times: tiles to pixels.
-static uint16_t times_eight(PortCpu* c, uint16_t v) {
-  for (int i = 0; i < 3; i++) v = asl16(c, v);
-  return v;
+  stop(c, k, 0x82da10u, RADAR_READS_AXY);
 }
 
 // `$82:DA14`: where the panel's middle is on the screen, for the square,
@@ -366,29 +374,26 @@ static uint16_t times_eight(PortCpu* c, uint16_t v) {
 void radar_panel_place(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
   const uint16_t page = c->d;
+  pull16(w, c);  // what the panel's ask left on the stack
   pull16(w, c);
-  c->y = pull16(w, c);
-  c->a = times_eight(c, field(w, page, RADAR_DP_COLUMN));
-  set_c(c, false);
-  c->a = adc16(c, c->a, RADAR_MIDDLE);
-  set_field(w, page, RADAR_DP_MIDDLE_X, c->a);
-  // No `CLC` here: the carry is the last shift's.
-  c->a = times_eight(c, field(w, page, RADAR_DP_ROW));
-  c->a = adc16(c, c->a, RADAR_MIDDLE);
-  set_field(w, page, RADAR_DP_MIDDLE_Y, c->a);
+  const uint16_t column = field(w, page, RADAR_DP_COLUMN);
+  set_field(w, page, RADAR_DP_MIDDLE_X,
+            (uint16_t)((column << 3) + RADAR_MIDDLE));
+  // No `CLC` here: the carry is the last shift's, the row's bit 13.
+  const uint16_t row = field(w, page, RADAR_DP_ROW);
+  set_field(w, page, RADAR_DP_MIDDLE_Y,
+            (uint16_t)((row << 3) + RADAR_MIDDLE + ((row >> 13) & 1u)));
 
+  const uint16_t tile = (uint16_t)(
+      ((field(w, page, RADAR_DP_ROW) + RADAR_COUNT_ROWS_DOWN) << 5) +
+      field(w, page, RADAR_DP_COLUMN));
   set_c(c, false);
-  c->a = adc16(c, field(w, page, RADAR_DP_ROW), RADAR_COUNT_ROWS_DOWN);
-  for (int i = 0; i < 5; i++) c->a = asl16(c, c->a);
-  set_c(c, false);
-  c->a = adc16(c, c->a, field(w, page, RADAR_DP_COLUMN));
-  set_c(c, false);
-  c->a = adc16(c, c->a, RADAR_COUNT_BASE);
-  c->x = field(w, page, RADAR_DP_PLAYER);
-  set_nz16(c, c->x);
-  wram_w16(w, (uint16_t)(W_RADAR_COUNT_AT + c->x), c->a);
+  const uint16_t count_at = adc16(c, tile, RADAR_COUNT_BASE);
+  const uint16_t player = field(w, page, RADAR_DP_PLAYER);
+  wram_w16(w, (uint16_t)(W_RADAR_COUNT_AT + player), count_at);
+  set_nz16(c, player);
   k->blocks[RD_PLACE]++;
-  c->pc = 0x82da42u;
+  stop(c, k, 0x82da42u, 0);
 }
 
 // `$82:DA46`: the square's display record, which `actor_slot_alloc` has
@@ -414,10 +419,12 @@ void radar_square_set(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   wram_w16(w, (uint16_t)(square + ACTOR_ATTR), RADAR_SQUARE_ATTR);
   wram_w16(w, (uint16_t)(square + ACTOR_FLAGS),
            wram_r16(w, (uint16_t)(square + ACTOR_FLAGS)) | RADAR_SQUARE_FLAGS);
-  lda(c, 0x0000);
+  // No handler: `thread_set_handler` with A and Y zero.
+  c->a = 0x0000;
   c->y = 0x0000;
+  set_nz16(c, 0);
   k->blocks[RD_SQUARE]++;
-  c->pc = 0x82da85u;
+  stop(c, k, 0x82da85u, RADAR_READS_A | RADAR_READS_Y);
 }
 
 // `$82:DA89`: no neighbour shown yet and a count the first frame will find
@@ -428,11 +435,13 @@ void radar_panel_show(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   const uint16_t page = c->d;
   set_field(w, page, RADAR_DP_SHOWN, 0);
   set_field(w, page, RADAR_DP_LEFT, RADAR_COUNT_UNKNOWN);
-  c->x = field(w, page, RADAR_DP_PLAYER);
-  lda(c, table(w, rom, RADAR_CHANNELS + c->x) | wram_r16(w, W_HDMA_CHANNELS));
-  wram_w16(w, W_HDMA_CHANNELS, c->a);
+  const uint16_t channels =
+      table(w, rom, RADAR_CHANNELS + field(w, page, RADAR_DP_PLAYER)) |
+      wram_r16(w, W_HDMA_CHANNELS);
+  wram_w16(w, W_HDMA_CHANNELS, channels);
+  set_nz16(c, channels);
   k->blocks[RD_SHOW]++;
-  c->pc = 0x82da9bu;
+  stop(c, k, 0x82da9bu, 0);
 }
 
 // `$82:DBC1`: a rectangle of tiles asked for, X across and Y down from the
@@ -442,50 +451,52 @@ void radar_tiles_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   wram_w16(w, W_TILE_RECT_RECORD, c->a);
   wram_w16(w, W_TILE_RECT_RECORD + 2, wram_r16(w, (uint16_t)(c->s + 4)));
   push16(w, c, c->d);
-  push16(w, c, 0x0000);
+  push16(w, c, 0x0000);  // `PEA $0000 : PLD`
   c->d = pull16(w, c);
   const uint32_t record = wram_r16(w, W_TILE_RECT_RECORD) |
                           (uint32_t)wram_r8(w, W_TILE_RECT_RECORD + 2) << 16;
 
-  // Thirty-two words a row, and no `CLC`: the carry is the last shift's.
-  c->a = c->y;
-  for (int i = 0; i < 5; i++) c->a = asl16(c, c->a);
-  c->a = adc16(c, c->a, table(w, rom, record + TILE_RECT_CORNER));
-  wram_w16(w, W_TILE_RECT_AT, c->a);
+  // Thirty-two words a row, and no `CLC`: the carry is the last shift's,
+  // Y's bit 11.
+  set_c(c, (c->y & 0x0800u) != 0);
+  wram_w16(w, W_TILE_RECT_AT,
+           adc16(c, (uint16_t)(c->y << 5),
+                 table(w, rom, record + TILE_RECT_CORNER)));
   set_c(c, false);
-  c->a = adc16(c, c->x, wram_r16(w, W_TILE_RECT_AT));
-  wram_w16(w, W_TILE_RECT_AT, c->a);
+  wram_w16(w, W_TILE_RECT_AT, adc16(c, c->x, wram_r16(w, W_TILE_RECT_AT)));
 
-  c->a = asl16(c, table(w, rom, record + TILE_RECT_ACROSS));
-  wram_w16(w, W_TILE_RECT_ROW_BYTES, c->a);
+  const uint16_t across = table(w, rom, record + TILE_RECT_ACROSS);
+  set_c(c, (across & 0x8000u) != 0);  // its `ASL`
+  wram_w16(w, W_TILE_RECT_ROW_BYTES, (uint16_t)(across << 1));
   wram_w16(w, W_TILE_RECT_ROWS, table(w, rom, record + TILE_RECT_DOWN));
   wram_w16(w, W_TILE_RECT_SOURCE, table(w, rom, record + TILE_RECT_WORDS));
   wram_w16(w, W_TILE_RECT_SOURCE + 2,
            table(w, rom, record + TILE_RECT_WORDS + 2));
-  lda(c, (uint16_t)TILE_RECT_JOB_PC);
+  c->a = (uint16_t)TILE_RECT_JOB_PC;
   c->y = RADAR_BANK;
   set_nz16(c, c->y);
   k->blocks[RD_TILES_ASK]++;
-  c->pc = RADAR_TILES_QUEUE_PC;
+  stop(c, k, RADAR_TILES_QUEUE_PC, RADAR_READS_A | RADAR_READS_Y);
 }
 
-// `$82:DC0A  PLD`, and its `RTL` is the harness's.
+// `$82:DC0A  PLD`, and its `RTL` is the harness's. Both callers load what
+// they use next.
 void radar_tiles_asked(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)rom;
   c->d = pull16(w, c);
   set_nz16(c, c->d);
   k->blocks[RD_TILES_ASKED]++;
-  c->pc = 0x82dc0bu;
+  stop(c, k, 0x82dc0bu, 0);
 }
 
 // `$82:DC45`: the job that gives the hardware its channels, by a jump to
-// `vbl_queue_a_add`.
+// `vbl_queue_a_add`. X goes through to the caller when the queue is full.
 void radar_channels_ask(Wram* w, const Rom* rom, PortCpu* c, RadarWork* k) {
   (void)w;
   (void)rom;
-  lda(c, (uint16_t)HDMA_CHANNELS_JOB_PC);
+  c->a = (uint16_t)HDMA_CHANNELS_JOB_PC;
   c->y = RADAR_BANK;
   set_nz16(c, c->y);
   k->blocks[RD_CHANNELS_ASK]++;
-  c->pc = VBL_QUEUE_A_ADD_PC;
+  stop(c, k, VBL_QUEUE_A_ADD_PC, RADAR_READS_AXY);
 }
