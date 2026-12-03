@@ -1,6 +1,6 @@
 // The console's CPU with no 65816 in it, for `zamn`.
 //
-// It defines what LakeSnes's `cpu.h` declares, so the console links against
+// It defines what `cpu.h` declares, so the console links against
 // it in place of `cpu.c`. The ports run every instruction; the harness takes
 // the NMI and waits out a `WAI` itself (`cosim.c`). What is left here is what
 // the CPU does that is not an instruction:
@@ -67,8 +67,6 @@ void cpu_handleState(Cpu* cpu, StateHandler* sh) {
 }
 
 void cpu_nmi(Cpu* cpu) { cpu->nmiWanted = true; }
-
-void cpu_setIrq(Cpu* cpu, bool state) { cpu->irqWanted = state; }
 
 static uint8_t bus_read(Cpu* cpu, uint32_t adr) {
   return cpu->read(cpu->mem, adr);

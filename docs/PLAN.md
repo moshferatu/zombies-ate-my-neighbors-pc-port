@@ -37,17 +37,19 @@ sample on every movie. See `docs/sound.md`.
 | Piece | In place of | What it is |
 |---|---|---|
 | `src/cpu/none.c` | `cpu.c` | The registers, the reset and the wait for an interrupt. It runs no instruction: if the game reaches one no port runs, it says where and stops |
-| `src/machine/console.c` | `snes.c`, `snes_other.c` | The clock, the bus, WRAM, the console's registers, the NMI, the pads read each frame, saved states |
+| `src/machine/console.c` | `snes.c`, `snes_other.c` | The clock, the bus, WRAM, the console's registers, the NMI, the pads read each frame, saved states. No IRQ timers, manual pad reads or `$2180`: if the game uses one, it says which and stops |
 | `src/machine/dma.c` | `dma.c` | DMA, and HDMA a line at a time |
 | `src/machine/cart.c` | `cart.c` | The ROM loaded and mapped: LoROM, NTSC |
-| `src/machine/pads.c` | `input.c` | The pads' shift registers |
+| `src/machine/pads.c` | `input.c` | The buttons held, and the pads' share of a saved state |
 | `src/machine/state.c` | `statehandler.c` | A saved state written and read a field at a time |
 | nothing | `apu.c`, `spc.c`, `dsp.c` | The port's sound is attached before the console is reset |
 
 Each keeps LakeSnes's functions and structures, since the harness, the
 picture and the sound share them with the test programs, and its layout of
-a saved state, so a quick save loads in either build. LakeSnes's headers
-are all that is left of it in the game. `zamn_with_ppu` and the test
+a saved state, so a quick save loads in either build. Since 2026-12-03
+the headers are the port's too: `src/machine/{snes,cpu,dma,cart,input,
+statehandler}.h`, which LakeSnes is built against, and `zamn` is compiled
+with nothing of LakeSnes in its include path. `zamn_with_ppu` and the test
 programs still link LakeSnes, and `--stock` and `-r`, which run some of
 the game on the 65816, are in `zamn_with_ppu` alone.
 
@@ -800,8 +802,13 @@ port's sound is attached before the console is reset. `zamn_machine` is
 these as object files, and `zamn.exe` links no LakeSnes library at all.
 
 What the list above asks beyond that, a console cut to what this game uses,
-is left: the IRQ timers, the manual pad reads, `$2180` and PAL's lines are
-still there because LakeSnes's interface has them.
+was done on 2026-12-03: the IRQ timers, the manual pad reads and `$2180`
+are gone from `src/machine`, and reaching one stops the game with a message,
+as an unported instruction does. PAL's timing was never in it. Their fields
+stay in the structure, which LakeSnes shares, and in a saved state at the
+values they would have, until a saved state has a layout of the port's own.
+Checked by quick saves at three frames on three movies: the same bytes but
+the two timer words, which the reset sets and the cut console ignores.
 
 ### Step 4. The sound
 
@@ -844,8 +851,9 @@ answer a command. See the risks.
 - **The link.** As with the PPU: the console is split into libraries, and
   `zamn.exe` is linked against none. A call of LakeSnes from anywhere in
   the game is then a link error. `zamn_with_ppu` grows into the build that
-  has all of it. Done 2026-10-30, but for the headers: the game still
-  includes LakeSnes's for the layouts of `Snes`, `Cpu` and `Dma`.
+  has all of it. Done 2026-10-30, and the headers on 2026-12-03: they
+  are the port's (`src/machine/*.h`), LakeSnes is built against them, and
+  no object in `zamn` is compiled with LakeSnes's directory in its path.
 
 ## How each step is checked
 

@@ -1,4 +1,15 @@
 
+// The console, as the game, the harness, `src/video` and `src/sound` see it.
+//
+// This header and the five beside it (`cpu.h`, `dma.h`, `cart.h`, `input.h`,
+// `statehandler.h`) are the port's: `src/machine` is the console they
+// describe, and `zamn` is built from them with nothing of LakeSnes in its
+// include path. They began as LakeSnes's (MIT, see
+// `third_party/lakesnes/LICENSE.txt`), and LakeSnes, which the harness and
+// the test programs still run, is built against them, so a console is the
+// same structure in either. Its PPU and APU are only named here: `apu` and
+// `ppu` are NULL in `zamn`, and only LakeSnes's own files see inside them.
+
 #ifndef SNES_H
 #define SNES_H
 
@@ -25,9 +36,7 @@ typedef void (*SnesWriteHook)(Snes* snes, uint32_t adr, uint8_t val,
 typedef SnesWriteHook SnesReadHook;
 
 #include "cpu.h"
-#include "apu.h"
 #include "dma.h"
-#include "ppu.h"
 #include "cart.h"
 #include "input.h"
 #include "statehandler.h"
@@ -77,13 +86,13 @@ typedef struct SnesSound {
 
 struct Snes {
   Cpu* cpu;
-  Apu* apu;
+  struct Apu* apu;
   SnesSound sound;  // see `SnesSound`; all NULL for the APU
   // The PPU, which is the console's video chip unless `snes_setVideo` has
   // said otherwise: `video` is who is asked. NULL, as is the way to free it,
   // in a console made without one.
-  Ppu* ppu;
-  void (*freePpu)(Ppu* ppu);
+  struct Ppu* ppu;
+  void (*freePpu)(struct Ppu* ppu);
   SnesVideo video;
   Dma* dma;
   Cart* cart;

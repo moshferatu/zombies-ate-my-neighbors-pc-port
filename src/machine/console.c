@@ -1,6 +1,6 @@
 // The console, for `zamn`: its clock, its bus, WRAM and its own registers.
 //
-// It is what LakeSnes's `snes.h` declares, on its `Snes`, which the harness,
+// It is what `snes.h` declares, on its `Snes`, which the harness,
 // `src/video` and `src/sound` all use, so it is the same machine to them in
 // either build. It is made without a PPU (`src/video` is the video chip) and
 // without a sound chip (the port's sound is attached before it is reset), and
@@ -18,9 +18,8 @@
 //   * 1104: HDMA copies the line's bytes.
 //
 // Once a line, when the clock passes 536, the DRAM is refreshed: 40 cycles
-// that are nobody's. The H and V timers raise the IRQ when the beam meets
-// them (the game never sets them). Stretches of a line where none of that
-// can happen are counted in one go, which is what keeps the clock cheap.
+// that are nobody's. Stretches of a line where none of that can happen are
+// counted in one go, which is what keeps the clock cheap.
 //
 // **The sound** is told how many of its cycles have passed whenever the game
 // touches its ports and at the end of a frame: the fraction 32,040 * 32 /
@@ -28,11 +27,18 @@
 // a double, so that its rounding is the same however the clock is stepped.
 //
 // **The bus**: WRAM at `$7E`-`$7F` and mirrored low in the system banks;
-// the B bus at `$2100`-`$21FF` (the video chip, the sound's four ports and
-// `$2180`); the pads at `$4016`-`$4017`; the console's registers at
-// `$4200`-`$421F`; DMA's at `$4300`-`$437F`; and the cartridge behind it
-// all. An access takes 6, 8 or 12 cycles by where it is, and `$420D` makes
-// ROM in banks `$80`-`$FF` the quicker one. DMA due goes first.
+// the B bus at `$2100`-`$21FF` (the video chip and the sound's four ports);
+// the console's registers at `$4200`-`$421F`; DMA's at `$4300`-`$437F`; and
+// the cartridge behind it all. An access takes 6, 8 or 12 cycles by where it
+// is, and `$420D` makes ROM in banks `$80`-`$FF` the quicker one. DMA due
+// goes first.
+//
+// **What it leaves out** is what this game never uses: the H and V timers'
+// IRQ (the reset sets the timers and nothing turns them on), the pads read
+// by hand at `$4016`-`$4017`, the WRAM port at `$2180`-`$2183`, and PAL's
+// timing. Should the game reach one, it says which and stops, as the CPU
+// does at an instruction no port runs. Their fields stay in a saved state,
+// at the values they would have here, since the layout is LakeSnes's.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +93,15 @@ void snes_free(Snes* snes) {
 static void no_sound(void) {
   fprintf(stderr, "zamn: the console was run with no sound attached.\n");
   abort();
+}
+
+// The game used a part of the console this one does not have.
+static void missing(const char* what, uint32_t adr) {
+  fprintf(stderr,
+          "zamn: the game used %s ($%04X), which this console leaves out, "
+          "since the game was not known to. It stops here.\n",
+          what, (unsigned)adr);
+  exit(3);
 }
 
 // Loading the ROM resets the console before the sound is attached, so the
@@ -155,22 +170,26 @@ static void catch_up_sound(Snes* snes) {
   snes->apuCatchupCycles -= (double)ran;
 }
 
+// A pad's sixteen bits as the console reads them: B, the first out of the
+// pad, in bit 15.
+static uint16_t pad_bits(const Input* pad) {
+  uint16_t bits = 0;
+  for (int i = 0; i < 16; i++)
+    if (pad->currentState & (1u << i)) bits |= (uint16_t)(0x8000u >> i);
+  return bits;
+}
+
 // After the frame's blank begins: both pads read into `$4218`-`$421F`, which
-// shows as busy in `$4212` for a while.
+// shows as busy in `$4212` for a while. A pad has one data line, so the
+// third and fourth words are nought. What a pad holds after it is what its
+// shift register would: the latch let go and ones shifted in behind the
+// buttons, which goes into a saved state.
 static void read_pads(Snes* snes) {
-  memset(snes->portAutoRead, 0, sizeof(snes->portAutoRead));
-  input_latch(snes->input1, true);
-  input_latch(snes->input2, true);
-  input_latch(snes->input1, false);
-  input_latch(snes->input2, false);
-  for (int i = 0; i < 16; i++) {
-    const uint8_t a = input_read(snes->input1);
-    const uint8_t b = input_read(snes->input2);
-    snes->portAutoRead[0] |= (uint16_t)((a & 1) << (15 - i));
-    snes->portAutoRead[2] |= (uint16_t)(((a >> 1) & 1) << (15 - i));
-    snes->portAutoRead[1] |= (uint16_t)((b & 1) << (15 - i));
-    snes->portAutoRead[3] |= (uint16_t)(((b >> 1) & 1) << (15 - i));
-  }
+  snes->portAutoRead[0] = pad_bits(snes->input1);
+  snes->portAutoRead[1] = pad_bits(snes->input2);
+  snes->portAutoRead[2] = snes->portAutoRead[3] = 0;
+  snes->input1->latchLine = snes->input2->latchLine = false;
+  snes->input1->latchedState = snes->input2->latchedState = 0xffff;
 }
 
 // The start of a line.
@@ -201,14 +220,6 @@ static void line_begins(Snes* snes) {
 static void step(Snes* snes) {
   snes->apuCatchupCycles += SOUND_CYCLES_PER_MASTER * 2.0;
   snes->cycles += 2;
-  const bool irq_now = (snes->vIrqEnabled || snes->hIrqEnabled) &&
-                       (snes->vPos == snes->vTimer || !snes->vIrqEnabled) &&
-                       (snes->hPos == snes->hTimer * 4 || !snes->hIrqEnabled);
-  if (!snes->irqCondition && irq_now) {
-    snes->inIrq = true;
-    cpu_setIrq(snes->cpu, true);
-  }
-  snes->irqCondition = irq_now;
   switch (snes->hPos) {
     case 0:
       line_begins(snes);
@@ -246,8 +257,7 @@ static void step(Snes* snes) {
 }
 
 // How many of the next `most` steps would only move the counters: none on
-// a place in the line that acts, none that ends a line, and none where the
-// timers' condition would change.
+// a place in the line that acts, and none that ends a line.
 static int quiet_steps(const Snes* snes, int most) {
   const int h = snes->hPos;
   if ((h & 1) || h == 0 || h == HDMA_BEGIN_AT || h == DRAW_AT || h == HDMA_LINE_AT)
@@ -259,14 +269,7 @@ static int quiet_steps(const Snes* snes, int most) {
              : h < DRAW_AT     ? DRAW_AT
              : h < HDMA_LINE_AT ? HDMA_LINE_AT
                                 : 1358;
-  bool condition = false;
-  if (snes->vIrqEnabled || snes->hIrqEnabled) {
-    const int at = snes->hTimer * 4;
-    if (snes->hIrqEnabled && at == h) return 0;
-    if (snes->hIrqEnabled && at > h && at < stop) stop = at;
-    condition = !snes->hIrqEnabled && snes->vPos == snes->vTimer;
-  }
-  if (condition != snes->irqCondition || h >= stop) return 0;
+  if (h >= stop) return 0;
   const int steps = (stop - h) / 2;
   return steps < most ? steps : most;
 }
@@ -324,11 +327,7 @@ uint8_t snes_readBBus(Snes* snes, uint8_t adr) {
     catch_up_sound(snes);
     return snes->sound.read(snes->sound.user, adr & 3);
   }
-  if (adr == 0x80) {
-    const uint8_t v = snes->ram[snes->ramAdr++];
-    snes->ramAdr &= 0x1ffff;
-    return v;
-  }
+  if (adr == 0x80) missing("the WRAM port", 0x2180);
   return snes->openBus;
 }
 
@@ -342,16 +341,7 @@ void snes_writeBBus(Snes* snes, uint8_t adr, uint8_t val) {
     snes->sound.write(snes->sound.user, adr & 3, val);
     return;
   }
-  switch (adr) {
-    case 0x80:
-      snes->ram[snes->ramAdr++] = val;
-      snes->ramAdr &= 0x1ffff;
-      break;
-    case 0x81: snes->ramAdr = (snes->ramAdr & 0x1ff00) | val; break;
-    case 0x82: snes->ramAdr = (snes->ramAdr & 0x100ff) | (uint32_t)val << 8; break;
-    case 0x83: snes->ramAdr = (snes->ramAdr & 0x0ffff) | (uint32_t)(val & 1) << 16; break;
-    default: break;
-  }
+  if (adr <= 0x83) missing("the WRAM port", 0x2100u | adr);
 }
 
 // -- the console's registers, $4200-$421F ----------------------------------
@@ -363,12 +353,7 @@ static uint8_t register_read(Snes* snes, uint16_t adr) {
       snes->inNmi = false;
       return v | (snes->openBus & 0x70);
     }
-    case 0x4211: {  // the IRQ's flag, read and cleared
-      const uint8_t v = (uint8_t)(snes->inIrq << 7);
-      snes->inIrq = false;
-      cpu_setIrq(snes->cpu, false);
-      return v | (snes->openBus & 0x7f);
-    }
+    case 0x4211: return snes->openBus & 0x7f;  // the IRQ's flag: never raised
     case 0x4212: {  // the blanks, and the pads being read
       const bool hblank = snes->hPos < 4 || snes->hPos >= 1096;
       const uint8_t v = (uint8_t)((snes->autoJoyTimer > 0) | hblank << 6 | snes->inVblank << 7);
@@ -389,15 +374,10 @@ static uint8_t register_read(Snes* snes, uint16_t adr) {
 
 static void register_write(Snes* snes, uint16_t adr, uint8_t val) {
   switch (adr) {
-    case 0x4200:  // the pads' reading, the timers' IRQ and the NMI
+    case 0x4200:  // the pads' reading and the NMI
+      if (val & 0x30) missing("the timers' IRQ", adr);
       snes->autoJoyRead = val & 0x01;
       if (!snes->autoJoyRead) snes->autoJoyTimer = 0;
-      snes->hIrqEnabled = val & 0x10;
-      snes->vIrqEnabled = val & 0x20;
-      if (!snes->hIrqEnabled && !snes->vIrqEnabled) {
-        snes->inIrq = false;
-        cpu_setIrq(snes->cpu, false);
-      }
       // The NMI turned on inside the blank comes at once.
       if (!snes->nmiEnabled && (val & 0x80) && snes->inNmi) cpu_nmi(snes->cpu);
       snes->nmiEnabled = val & 0x80;
@@ -419,10 +399,7 @@ static void register_write(Snes* snes, uint16_t adr, uint8_t val) {
         snes->multiplyResult = (uint16_t)(snes->divideA % val);
       }
       break;
-    case 0x4207: snes->hTimer = (uint16_t)((snes->hTimer & 0x100) | val); break;
-    case 0x4208: snes->hTimer = (uint16_t)((snes->hTimer & 0x0ff) | (val & 1) << 8); break;
-    case 0x4209: snes->vTimer = (uint16_t)((snes->vTimer & 0x100) | val); break;
-    case 0x420a: snes->vTimer = (uint16_t)((snes->vTimer & 0x0ff) | (val & 1) << 8); break;
+    // `$4207`-`$420A`, the timers, are set by the reset and never used.
     case 0x420b: dma_startDma(snes->dma, val, false); break;
     case 0x420c: dma_startDma(snes->dma, val, true); break;
     case 0x420d: snes->fastMem = val & 0x01; break;
@@ -443,8 +420,7 @@ static uint8_t bus_read(Snes* snes, uint32_t adr24) {
   if (system_bank(bank)) {
     if (adr < 0x2000) return snes->ram[adr];
     if (adr >= 0x2100 && adr < 0x2200) return snes_readBBus(snes, (uint8_t)adr);
-    if (adr == 0x4016) return input_read(snes->input1) | (snes->openBus & 0xfc);
-    if (adr == 0x4017) return input_read(snes->input2) | (snes->openBus & 0xe0) | 0x1c;
+    if (adr == 0x4016 || adr == 0x4017) missing("the pads read by hand", adr);
     if (adr >= 0x4200 && adr < 0x4220) return register_read(snes, adr);
     if (adr >= 0x4300 && adr < 0x4380) return dma_read(snes->dma, adr);
   }
@@ -465,10 +441,7 @@ void snes_write(Snes* snes, uint32_t adr24, uint8_t val) {
   if (system_bank(bank)) {
     if (adr < 0x2000) snes->ram[adr] = val;
     if (adr >= 0x2100 && adr < 0x2200) snes_writeBBus(snes, (uint8_t)adr, val);
-    if (adr == 0x4016) {
-      input_latch(snes->input1, val & 1);
-      input_latch(snes->input2, val & 1);
-    }
+    if (adr == 0x4016) missing("the pads read by hand", adr);
     if (adr >= 0x4200 && adr < 0x4220) register_write(snes, adr, val);
     if (adr >= 0x4300 && adr < 0x4380) dma_write(snes->dma, adr, val);
   }

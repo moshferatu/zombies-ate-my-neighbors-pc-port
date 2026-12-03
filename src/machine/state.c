@@ -1,6 +1,6 @@
 // A saved state, written and read a field at a time, for `zamn`.
 //
-// It is what LakeSnes's `statehandler.h` declares, so the console and the
+// It is what `statehandler.h` declares, so the console and the
 // port's own pieces (`video/state.c`, `sound/console.c`) save through it in
 // either build, and a quick save from one loads in the other. The layout is
 // the plain one: each field little-endian at its own size, a bool as one

@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "apu.h"
 #include "snes.h"
 
 #include "analysis/cdl.h"

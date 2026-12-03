@@ -1,6 +1,6 @@
 // The cartridge, for `zamn`: the ROM where the console's bus finds it.
 //
-// It is what LakeSnes's `cart.h` declares. The game's cartridge is LoROM,
+// It is what `cart.h` declares. The game's cartridge is LoROM,
 // a megabyte with no RAM and no chip, and that is the mapping here: each bank
 // has 32 KB of ROM at $8000-$FFFF, mirrored at $80-$FF, and banks $40-$7D
 // and $C0-$FF have it at $0000-$7FFF too. Battery RAM, which this game has

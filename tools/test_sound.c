@@ -34,6 +34,7 @@
 #include <string.h>
 
 #include "analysis/movie_apply.h"
+#include "apu.h"
 #include "snes.h"
 #include "sound/chip.h"
 #include "sound/player.h"

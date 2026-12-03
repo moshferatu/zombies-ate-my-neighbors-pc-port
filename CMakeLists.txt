@@ -20,24 +20,30 @@ endif()
 # keeps using. See third_party/lakesnes/LICENSE.txt.
 #
 # `snescore` is the whole console. `snescore_without_ppu` is all of it but the
-# emulated PPU and the one file that calls it. The libraries of the port's
-# own take only LakeSnes's headers (`snescore_headers`), and each program
-# says which console it runs on.
+# emulated PPU and the one file that calls it. The console's structures and
+# functions are declared by the port (`src/machine/*.h`, `zamn_console_headers`),
+# and LakeSnes is built against them. The libraries of the port's own take
+# only those headers, and each program says which console it runs on.
+# `snescore_headers` adds LakeSnes's own (its PPU and APU), for the programs
+# that look inside them.
 #
 # `zamn` runs on `zamn_machine`, which is the port's own and has nothing of
-# LakeSnes but its headers: the console, DMA, the cartridge, the pads and the
-# saved state's writer (`src/machine`), with no sound chip, since the game
-# attaches the port's sound, and a 65816 that runs no instruction
-# (`src/cpu/none.c`). It is object files and not an archive, so that a linker
-# that reads archives once, in order, finds all of it.
+# LakeSnes: the console, DMA, the cartridge, the pads and the saved state's
+# writer (`src/machine`), with no sound chip, since the game attaches the
+# port's sound, and a 65816 that runs no instruction (`src/cpu/none.c`). It
+# is object files and not an archive, so that a linker that reads archives
+# once, in order, finds all of it.
 # ---------------------------------------------------------------------------
 file(GLOB SNES_CORE_SRC third_party/lakesnes/snes/*.c)
 set(SNES_PPU_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lakesnes/snes/ppu.c
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lakesnes/snes/snes_ppu.c)
 list(REMOVE_ITEM SNES_CORE_SRC ${SNES_PPU_SRC})
+add_library(zamn_console_headers INTERFACE)
+target_include_directories(zamn_console_headers INTERFACE src/machine)
 add_library(snescore_headers INTERFACE)
 target_include_directories(snescore_headers INTERFACE third_party/lakesnes/snes)
+target_link_libraries(snescore_headers INTERFACE zamn_console_headers)
 add_library(snescore_without_ppu STATIC ${SNES_CORE_SRC})
 target_link_libraries(snescore_without_ppu PUBLIC snescore_headers)
 add_library(snescore STATIC ${SNES_PPU_SRC})
@@ -51,7 +57,7 @@ add_library(zamn_machine OBJECT
   src/machine/pads.c
   src/machine/state.c)
 target_include_directories(zamn_machine PUBLIC src)
-target_link_libraries(zamn_machine PUBLIC snescore_headers)
+target_link_libraries(zamn_machine PUBLIC zamn_console_headers)
 
 if(MSVC)
   # The vendored core is third-party C; silence its warnings, keep ours honest.
@@ -84,7 +90,7 @@ add_library(zamn_video STATIC
   src/video/state.c
   src/video/console.c)
 target_include_directories(zamn_video PUBLIC src)
-target_link_libraries(zamn_video PUBLIC snescore_headers)
+target_link_libraries(zamn_video PUBLIC zamn_console_headers)
 
 add_library(zamn_video_with_ppu STATIC src/video/beside.c src/video/with_ppu.c)
 target_link_libraries(zamn_video_with_ppu PUBLIC zamn_video snescore)
@@ -284,7 +290,7 @@ add_library(zamn_sound_driver STATIC src/sound/driver.c)
 target_link_libraries(zamn_sound_driver PUBLIC zamn_sound)
 # ...and put into a LakeSnes console in place of its APU (src/sound/console.h).
 add_library(zamn_sound_console STATIC src/sound/console.c)
-target_link_libraries(zamn_sound_console PUBLIC zamn_sound snescore_headers)
+target_link_libraries(zamn_sound_console PUBLIC zamn_sound zamn_console_headers)
 
 # The port's DSP beside LakeSnes's on every movie (tools/test_dsp.c): every
 # sample, every register, and the sound RAM the echo writes. `--break` shows
@@ -493,7 +499,7 @@ add_library(zamn_cosim_lib STATIC
   src/cosim/profile.c
   src/cosim/routines.c)
 target_include_directories(zamn_cosim_lib PUBLIC src)
-target_link_libraries(zamn_cosim_lib PUBLIC snescore_headers zamn_port zamn_analysis)
+target_link_libraries(zamn_cosim_lib PUBLIC zamn_console_headers zamn_port zamn_analysis)
 
 # zamn_cosim: runs the port against the ROM, either checked call-by-call
 # (`verify`) or actually substituted and diffed per frame (`run`).
@@ -540,7 +546,8 @@ if(ZAMN_BUILD_SDL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_sdl.c")
   # emulated PPU in it: it is linked against the console without one, so that
   # it builds at all is the proof that nothing it runs calls the PPU. Nor
   # has it a 65816 or a sound chip, and its console is the port's: it runs on
-  # `zamn_machine`, and links nothing of LakeSnes.
+  # `zamn_machine`, links nothing of LakeSnes, and is compiled with none of
+  # LakeSnes's headers in its include path.
   # `zamn_with_ppu` has the PPU beside `src/video`'s chip, and so `--renderer
   # check` and `emulated`, and the 65816, and so `--stock` and `-r`. It is the
   # test the game's picture is held to, and is left in the build directory.
@@ -558,7 +565,7 @@ if(ZAMN_BUILD_SDL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_sdl.c")
       # The desktop compositor's frame statistics, for the cadence report.
       target_link_libraries(${game} PRIVATE dwmapi)
     endif()
-    target_include_directories(${game} PRIVATE third_party/lakesnes/snes third_party/stb)
+    target_include_directories(${game} PRIVATE third_party/stb)
     if(MSVC)
       target_compile_definitions(${game} PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()

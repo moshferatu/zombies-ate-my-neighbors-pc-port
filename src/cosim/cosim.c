@@ -4109,72 +4109,11 @@ static bool accounted_for(const Cosim* c, uint32_t off) {
   return false;
 }
 
-// Is an HDMA channel writing this B-bus register, on either core? Then what
-// it holds at the `WAI` is the last line the table reached before the CPU got
-// there, which is where the beam was and not what the game computed.
-static bool hdma_writes(const Snes* s, uint8_t reg) {
-  for (int i = 0; i < 8; i++) {
-    const DmaChannel* ch = &s->dma->channel[i];
-    if (ch->hdmaActive && !ch->fromB && reg >= ch->bAdr && reg <= ch->bAdr + 3)
-      return true;
-  }
-  return false;
-}
-
-// What a register write leaves in the PPU: VRAM, CGRAM, OAM and the four
-// layers' scroll. WRAM is the game's state and the PPU's is the picture's, and
-// a port that writes registers can get the second wrong with the first right.
-// False when the two agree; otherwise the first difference, in `buf`.
-static bool video_differs(const Snes* ref, const Snes* nat, char* buf,
-                          int size) {
-  const Ppu* a = ref->ppu;
-  const Ppu* b = nat->ppu;
-  for (int i = 0; i < 0x8000; i++)
-    if (a->vram[i] != b->vram[i]) {
-      snprintf(buf, size, "VRAM word $%04X: stock $%04X, native $%04X", i,
-               a->vram[i], b->vram[i]);
-      return true;
-    }
-  for (int i = 0; i < 0x100; i++)
-    if (a->cgram[i] != b->cgram[i]) {
-      snprintf(buf, size, "CGRAM word $%02X: stock $%04X, native $%04X", i,
-               a->cgram[i], b->cgram[i]);
-      return true;
-    }
-  for (int i = 0; i < 0x100; i++)
-    if (a->oam[i] != b->oam[i]) {
-      snprintf(buf, size, "OAM word $%02X: stock $%04X, native $%04X", i,
-               a->oam[i], b->oam[i]);
-      return true;
-    }
-  for (int i = 0; i < 0x20; i++)
-    if (a->highOam[i] != b->highOam[i]) {
-      snprintf(buf, size, "OAM high byte $%02X: stock $%02X, native $%02X", i,
-               a->highOam[i], b->highOam[i]);
-      return true;
-    }
-  for (int l = 0; l < 4; l++) {
-    const uint8_t hreg = (uint8_t)(0x0d + 2 * l), vreg = (uint8_t)(hreg + 1);
-    const bool h = !hdma_writes(ref, hreg) && !hdma_writes(nat, hreg);
-    const bool v = !hdma_writes(ref, vreg) && !hdma_writes(nat, vreg);
-    if ((h && a->bgLayer[l].hScroll != b->bgLayer[l].hScroll) ||
-        (v && a->bgLayer[l].vScroll != b->bgLayer[l].vScroll)) {
-      snprintf(buf, size, "BG%d scroll: stock %u,%u, native %u,%u", l + 1,
-               a->bgLayer[l].hScroll, a->bgLayer[l].vScroll,
-               b->bgLayer[l].hScroll, b->bgLayer[l].vScroll);
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool side_start(Side* s, Snes* snes, const uint8_t* rom_data, int rom_len,
                        CosimMode mode, const char* movie_path) {
   memset(s, 0, sizeof *s);
   s->snes = snes;
   if (!snes_loadRom(s->snes, rom_data, rom_len)) return false;
-  // The comparison reads the PPU's memory and scroll, never its picture.
-  s->snes->ppu->noPixels = true;
   cosim_init(&s->cosim, s->snes, mode);
   // Each side replays the movie against its own frame counter. That is the
   // point of driving by scheduler pass rather than by PPU frame: the two cores
@@ -4228,8 +4167,8 @@ static bool side_pass(Side* s, uint64_t budget) {
   return false;
 }
 
-int cosim_lockstep(Snes* stock, Snes* native, const uint8_t* rom_data, int rom_len,
-                   const char* movie_path, int frames, const char* const* names,
+int cosim_lockstep(Snes* stock, Snes* native, CosimVideoDiffers video_differs,
+                   const uint8_t* rom_data, int rom_len, const char* movie_path, int frames, const char* const* names,
                    int name_count, bool verbose) {
   // Only the native side gets a harness; the reference side runs stock. Both
   // are driven by the same movie, so any difference between their WRAM is

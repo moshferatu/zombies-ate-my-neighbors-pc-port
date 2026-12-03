@@ -1,6 +1,6 @@
 // The console's DMA and HDMA, for `zamn`.
 //
-// It is what LakeSnes's `dma.h` declares, on its `Dma`, which the harness
+// It is what `dma.h` declares, on its `Dma`, which the harness
 // reads too (`cosim.c` asks whether HDMA is on). Each of the eight channels
 // copies between the A bus (ROM, WRAM) and the B bus (`$2100`-`$21FF`: the
 // video chip, the sound ports, `$2180`).
