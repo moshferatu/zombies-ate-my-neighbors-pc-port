@@ -5,7 +5,8 @@
 // each records the runs of its own instructions and every byte it stores to a
 // register, and the harness prices the runs and makes the writes on the ROM's
 // cycles. Everything else about them is ordinary: they read WRAM, write a word
-// or two of it, and return with the registers as the ROM leaves them.
+// or two of it, and return with Y and the status byte as the ROM leaves them
+// (A and X too, where the code after reads them).
 //
 // Three are queue A jobs, reached by the dispatcher's `RTL` and returning to
 // `$80:8401` with carry set to stay queued. `vram_queue_flush` is called by the

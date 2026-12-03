@@ -22446,7 +22446,10 @@ static bool accepts_boss_bg_dma(const Wram* w, const CosimRegs* in) {
 static HwStep g_vbl_steps[HW_TRACE_MAX];
 static HwTrace g_vbl_trace = {0, HW_TRACE_MAX, false, g_vbl_steps};
 
-#define VBL_SHIM(name)                                                      \
+// A job hands on only Y: the dispatchers load A and X before reading them,
+// and the NMI does after `vram_queue_flush`. `box_colours_set` stops at a
+// queue add, which reads A and Y, and `ppu_multiply` returns its product.
+#define VBL_SHIM(name, claims)                                              \
   static void shim_##name(Wram* w, const Rom* rom, const CosimRegs* in,    \
                           CosimRegs* out) {                                \
     (void)rom;                                                             \
@@ -22456,29 +22459,30 @@ static HwTrace g_vbl_trace = {0, HW_TRACE_MAX, false, g_vbl_steps};
     g_vbl_trace.full = false;                                              \
     name(w, &c, &g_vbl_trace);                                             \
     cpu_to(&c, out);                                                       \
+    out->regs = (claims);                                                  \
     cosim_hw(&g_vbl_trace, VBL_COST, fetch_fast(in));                      \
   }
 
-VBL_SHIM(vram_queue_flush)
-VBL_SHIM(sprite_upload_flush)
-VBL_SHIM(bg2_scroll_job)
-VBL_SHIM(camera_scroll_job)
-VBL_SHIM(scroll_shadow_job)
-VBL_SHIM(boss_bg_dma)
-VBL_SHIM(bg1_vscroll_job)
-VBL_SHIM(vram_send_job)
-VBL_SHIM(mosaic_off_job)
-VBL_SHIM(mosaic_job)
-VBL_SHIM(boss_mosaic_job)
-VBL_SHIM(saucer_mosaic_job)
-VBL_SHIM(boss_shake_job)
-VBL_SHIM(snakeoid_shake_job)
-VBL_SHIM(boss_bg_clear_job)
-VBL_SHIM(boss_bg_tiles_job)
-VBL_SHIM(box_colours_set)
-VBL_SHIM(box_up_job)
-VBL_SHIM(box_down_job)
-VBL_SHIM(ppu_multiply)
+VBL_SHIM(vram_queue_flush, COSIM_REG_Y)
+VBL_SHIM(sprite_upload_flush, COSIM_REG_Y)
+VBL_SHIM(bg2_scroll_job, COSIM_REG_Y)
+VBL_SHIM(camera_scroll_job, COSIM_REG_Y)
+VBL_SHIM(scroll_shadow_job, COSIM_REG_Y)
+VBL_SHIM(boss_bg_dma, COSIM_REG_Y)
+VBL_SHIM(bg1_vscroll_job, COSIM_REG_Y)
+VBL_SHIM(vram_send_job, COSIM_REG_Y)
+VBL_SHIM(mosaic_off_job, COSIM_REG_Y)
+VBL_SHIM(mosaic_job, COSIM_REG_Y)
+VBL_SHIM(boss_mosaic_job, COSIM_REG_Y)
+VBL_SHIM(saucer_mosaic_job, COSIM_REG_Y)
+VBL_SHIM(boss_shake_job, COSIM_REG_Y)
+VBL_SHIM(snakeoid_shake_job, COSIM_REG_Y)
+VBL_SHIM(boss_bg_clear_job, COSIM_REG_Y)
+VBL_SHIM(boss_bg_tiles_job, COSIM_REG_Y)
+VBL_SHIM(box_colours_set, COSIM_REG_A | COSIM_REG_Y)
+VBL_SHIM(box_up_job, COSIM_REG_Y)
+VBL_SHIM(box_down_job, COSIM_REG_Y)
+VBL_SHIM(ppu_multiply, COSIM_REG_ALL)
 
 // The box's colours, on the player's page; the multiplier, from a thread in
 // any bank that shows the registers.
@@ -22507,6 +22511,7 @@ static void shim_brightness_up_job(Wram* w, const Rom* rom,
   cpu_from(in, &c);
   const bool more = brightness_up_job(w, &c);
   ret_from_cpu(&c, out);
+  out->regs = COSIM_REG_Y;  // a job: see `VBL_SHIM`
   CosimRun run = {0, 0, 0};
   run_add(&run, &BU_STEP, 1);
   if (!more) run_add(&run, &VBL_COST[VBL_TAKEN], 1);
@@ -22521,6 +22526,7 @@ static void shim_brightness_down_job(Wram* w, const Rom* rom,
   cpu_from(in, &c);
   const bool more = brightness_down_job(w, &c);
   ret_from_cpu(&c, out);
+  out->regs = COSIM_REG_Y;  // a job: see `VBL_SHIM`
   CosimRun run = {0, 0, 0};
   run_add(&run, &BD_STEP, 1);
   if (more) {
