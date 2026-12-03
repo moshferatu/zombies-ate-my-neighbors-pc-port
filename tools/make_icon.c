@@ -3,8 +3,8 @@
 //
 // It is made from the player's cartridge when the launcher is built, not kept
 // in the repository, for the reason nothing else from the cartridge is kept
-// there. The core boots the ROM with nothing held and runs it to frame 2180,
-// which is a still of the title with no menu in it: the logo lands at about
+// there. The game boots as `zamn` does (`title.h`), with nothing held, and
+// runs to frame 2180, which is a still of the title with no menu in it: the logo lands at about
 // 2140, and the menu's sprites are first drawn at about 2260 (frames 2140 to
 // 2240 all qualify; 2180 has the spiral's centre nearest the middle). Nothing
 // is taken out of the picture, so nothing can be left half in it.
@@ -26,7 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "snes.h"
+#include "title.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -141,21 +141,19 @@ int main(int argc, char** argv) {
   long rom_len = 0;
   uint8_t* rom = read_file(argv[1], &rom_len);
   if (!rom) { fprintf(stderr, "error: cannot read '%s'\n", argv[1]); return 1; }
-  Snes* snes = snes_init();
-  if (!snes_loadRom(snes, rom, (int)rom_len)) {
-    fprintf(stderr, "error: the core rejected '%s'\n", argv[1]);
+  Title* title = title_boot(rom, rom_len);
+  if (!title) {
+    fprintf(stderr, "error: the console rejected '%s'\n", argv[1]);
     return 1;
   }
-  snes_setPixelFormat(snes, pixelFormatXRGB);
-  snes_reset(snes, true);
-  for (int i = 0; i < TITLE_FRAME; i++) snes_runFrame(snes);
+  title_run(title, TITLE_FRAME);
 
-  // The core's buffer is 512x480, doubled both ways, with the 224 lines of
-  // the picture from row 16. Every other pixel of every other row is the
+  // The frame is 512x480, doubled both ways, with the 224 lines of the
+  // picture from row 16. Every other pixel of every other row is the
   // picture, as linear RGB.
   uint8_t* fb = (uint8_t*)malloc(512 * 480 * 4);
   float* lin = (float*)malloc(sizeof(float) * SRC_W * SRC_H * 3);
-  snes_setPixels(snes, fb);
+  title_picture(title, fb);
   int lit = 0;
   for (int y = 0; y < SRC_H; y++)
     for (int x = 0; x < SRC_W; x++) {
@@ -219,6 +217,6 @@ int main(int argc, char** argv) {
   free(fb);
   free(lin);
   free(rom);
-  snes_free(snes);
+  title_free(title);
   return 0;
 }

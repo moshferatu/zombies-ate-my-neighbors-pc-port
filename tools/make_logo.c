@@ -3,9 +3,9 @@
 //
 // It is made from the player's cartridge when the launcher is built, not kept
 // in the repository, for the reason nothing else from the cartridge is kept
-// there (`tools/make_icon.c` does the same for the icon). The core boots the
-// ROM with nothing held and runs it to frame 2180, the still of the title the
-// icon is taken from. The logo is BG1 there, alone: the spiral is BG3, and
+// there (`tools/make_icon.c` does the same for the icon). The game boots as
+// `zamn` does (`title.h`), with nothing held, and runs to frame 2180, the
+// still of the title the icon is taken from. The logo is BG1 there, alone: the spiral is BG3, and
 // the menu's sprites are not up yet. The last frame is drawn twice, with
 // every other layer off and the backdrop black and then white, and a pixel
 // that is the same in both is the logo's. So its black outline stays, and
@@ -29,8 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ppu.h"
-#include "snes.h"
+#include "title.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -56,26 +55,25 @@ static uint8_t* read_file(const char* path, long* out_len) {
 // The title at TITLE_FRAME with BG1 alone over a backdrop of `backdrop`, a
 // SNES colour, as XRGB.
 static bool draw_title(const uint8_t* rom, long rom_len, uint16_t backdrop, uint32_t* out) {
-  Snes* snes = snes_init();
-  if (!snes_loadRom(snes, (uint8_t*)rom, (int)rom_len)) { snes_free(snes); return false; }
-  snes_setPixelFormat(snes, pixelFormatXRGB);
-  snes_reset(snes, true);
-  for (int i = 0; i < TITLE_FRAME - 1; i++) snes_runFrame(snes);
-  Ppu* ppu = snes->ppu;
-  for (int l = 1; l < 5; l++) ppu->layer[l].mainScreenEnabled = ppu->layer[l].subScreenEnabled = false;
-  ppu->cgram[0] = backdrop;
-  snes_runFrame(snes);
-  // The core's buffer is 512x480, doubled both ways, with the 224 lines of
-  // the picture from row 16.
+  Title* title = title_boot(rom, rom_len);
+  if (!title) return false;
+  title_run(title, TITLE_FRAME - 1);
+  // BG2 to BG4 and the sprites off, on both screens.
+  VideoChip* chip = title_chip(title);
+  for (int l = 1; l < 5; l++) chip->registers.main[l] = chip->registers.sub[l] = false;
+  video_set_colour(chip, 0, backdrop);
+  title_run(title, 1);
+  // The frame is 512x480, doubled both ways, with the 224 lines of the
+  // picture from row 16.
   uint8_t* fb = (uint8_t*)malloc(512 * 480 * 4);
-  snes_setPixels(snes, fb);
+  title_picture(title, fb);
   for (int y = 0; y < SRC_H; y++)
     for (int x = 0; x < SRC_W; x++) {
       const uint8_t* p = fb + ((size_t)(16 + y * 2) * 512 + x * 2) * 4;  // B, G, R, X
       out[y * SRC_W + x] = (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
     }
   free(fb);
-  snes_free(snes);
+  title_free(title);
   return true;
 }
 
@@ -93,7 +91,7 @@ int main(int argc, char** argv) {
   if (!rom) { fprintf(stderr, "error: cannot read '%s'\n", argv[1]); return 1; }
   static uint32_t dark[SRC_W * SRC_H], light[SRC_W * SRC_H];
   if (!draw_title(rom, rom_len, 0x0000, dark) || !draw_title(rom, rom_len, 0x7fff, light)) {
-    fprintf(stderr, "error: the core rejected '%s'\n", argv[1]);
+    fprintf(stderr, "error: the console rejected '%s'\n", argv[1]);
     return 1;
   }
 

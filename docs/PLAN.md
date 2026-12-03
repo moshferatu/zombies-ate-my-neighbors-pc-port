@@ -864,7 +864,12 @@ answer a command. See the risks.
 - **Saved states** in a layout of the port's own: WRAM, the registers, the
   clock, `src/video`'s share, the sound. Done 2026-12-03 (step 3 above).
 - **The launcher's icon and heading**, drawn when the game is built, by
-  `src/video` and not the PPU.
+  `src/video` and not the PPU. Done 2026-12-03: `zamn_icon` and `zamn_logo`
+  boot the game as `zamn` does (`tools/title.c`), on `zamn_machine` with
+  every port and the port's sound, and link nothing of LakeSnes. The heading
+  turns the layers off and sets the backdrop in the chip's registers where
+  it did in the PPU's. Both files are byte for byte what LakeSnes drew; with
+  the backdrop left alone, the heading's tool refuses the title.
 - **The link.** As with the PPU: the console is split into libraries, and
   `zamn.exe` is linked against none. A call of LakeSnes from anywhere in
   the game is then a link error. `zamn_with_ppu` grows into the build that

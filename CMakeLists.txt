@@ -150,28 +150,17 @@ if(MSVC)
   target_compile_definitions(zamn_bot_host PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
-# The launcher's icon (tools/make_icon.c): the title screen, drawn by the core
+# The launcher's icon (tools/make_icon.c): the title screen, drawn by the game
 # from the player's cartridge, as a Windows .ico. The launcher target below
 # runs it when there is a cartridge to run.
-add_executable(zamn_icon tools/make_icon.c)
-target_link_libraries(zamn_icon PRIVATE snescore)
-target_include_directories(zamn_icon PRIVATE third_party/stb)
-if(MSVC)
-  target_compile_definitions(zamn_icon PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-if(UNIX)
-  target_link_libraries(zamn_icon PRIVATE m)
-endif()
-
+#
 # The launcher's heading (tools/make_logo.c): the title screen's logo, drawn
-# by the core from the player's cartridge and cut from the title, as a C
+# by the game from the player's cartridge and cut from the title, as a C
 # header. The launcher target below runs it when there is a cartridge to run.
-add_executable(zamn_logo tools/make_logo.c)
-target_link_libraries(zamn_logo PRIVATE snescore)
-target_include_directories(zamn_logo PRIVATE third_party/stb)
-if(MSVC)
-  target_compile_definitions(zamn_logo PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
+#
+# Both boot the game as `zamn` does (tools/title.c), on `zamn_machine` and
+# `src/video`, with nothing of LakeSnes. They are defined further down, once
+# the port and the harness are.
 
 # ---------------------------------------------------------------------------
 # Phase 1: analysis toolchain. `analysis` holds the pieces the tracer and the
@@ -514,6 +503,21 @@ target_link_libraries(zamn_cosim_lib PUBLIC zamn_console_headers zamn_port zamn_
 # (`verify`) or actually substituted and diffed per frame (`run`).
 add_executable(zamn_cosim src/cosim.c)
 target_link_libraries(zamn_cosim PRIVATE zamn_cosim_lib snescore zamn_sound_console)
+
+# The launcher's icon and heading; see above.
+add_executable(zamn_icon tools/make_icon.c tools/title.c)
+add_executable(zamn_logo tools/make_logo.c tools/title.c)
+foreach(tool zamn_icon zamn_logo)
+  target_link_libraries(${tool} PRIVATE zamn_video_without_ppu zamn_machine zamn_cosim_lib
+                        zamn_sound_console)
+  target_include_directories(${tool} PRIVATE third_party/stb)
+  if(MSVC)
+    target_compile_definitions(${tool} PRIVATE _CRT_SECURE_NO_WARNINGS)
+  endif()
+  if(UNIX)
+    target_link_libraries(${tool} PRIVATE m)
+  endif()
+endforeach()
 
 # ---------------------------------------------------------------------------
 # The interactive frontend — the playable build, with the port substituted in.
