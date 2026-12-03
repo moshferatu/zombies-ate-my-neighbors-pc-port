@@ -136,8 +136,14 @@ enum {
   CU_BLOCK_COUNT
 };
 
+#define CURSOR_READS_A 0x01u
+#define CURSOR_READS_X 0x02u
+#define CURSOR_READS_Y 0x04u
+#define CURSOR_READS_AXY 0x07u
+
 typedef struct {
   uint16_t blocks[CU_BLOCK_COUNT];
+  uint8_t reads;  // `CURSOR_READS_*`: what the code where it stops reads
 } CursorWork;
 
 enum {
@@ -163,6 +169,7 @@ enum {
 typedef struct {
   uint16_t blocks[PK_BLOCK_COUNT];
   CursorWork turn;  // the count a turn ends with
+  uint8_t reads;    // `CURSOR_READS_*`
 } PickWork;
 
 // False unless the pointer is into the cartridge and what it names, the

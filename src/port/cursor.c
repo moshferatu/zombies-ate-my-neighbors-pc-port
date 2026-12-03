@@ -23,26 +23,31 @@ bool cursor_frame_supported(const Wram* w, const Rom* rom, uint16_t page) {
          wram_r16(w, (uint16_t)(W_CURSOR_DIRS + pad)) <= 0x0020;
 }
 
+// Where a turn stops, and which of A, X and Y the code there reads.
+static void stop(PortCpu* c, uint8_t* reads, uint32_t pc, uint8_t claims) {
+  c->pc = pc;
+  *reads = claims;
+}
+
 // `$82:B333`: put the cursor where it wants to be, or in at the far edge
 // from one it has gone past.
 static void put(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
-  c->y = rom_word(rom, screen(w, c->d));
-  c->x = wram_r16(w, W_CURSOR_RECORD);
-  c->a = wram_r16(w, W_CURSOR_WANT_X);
-  set_nz16(c, c->a);
+  const uint16_t which = rom_word(rom, screen(w, c->d));
+  const uint16_t record = wram_r16(w, W_CURSOR_RECORD);
+  uint16_t x = wram_r16(w, W_CURSOR_WANT_X);
   k->blocks[CU_PUT]++;
-  bool past_left = (c->a & 0x8000u) != 0;
+  bool past_left = (x & 0x8000u) != 0;
   if (past_left) {
     k->blocks[CU_TAKEN]++;
   } else {
-    cmp16(c, c->a, CURSOR_LEFT);
+    cmp16(c, x, CURSOR_LEFT);
     k->blocks[CU_LEFT_EQ]++;
-    if (c->a == CURSOR_LEFT) {
+    if (x == CURSOR_LEFT) {
       past_left = true;
       k->blocks[CU_TAKEN]++;
     } else {
       k->blocks[CU_BCC]++;
-      if (c->a < CURSOR_LEFT) {
+      if (x < CURSOR_LEFT) {
         past_left = true;
         k->blocks[CU_TAKEN]++;
       }
@@ -50,87 +55,82 @@ static void put(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
   }
   if (past_left) {
     PORT_COVER(cursor_past_left);
-    c->a = CURSOR_AT_RIGHT;
+    x = CURSOR_AT_RIGHT;
     k->blocks[CU_TO_RIGHT]++;
   } else {
-    cmp16(c, c->a, CURSOR_RIGHT);
+    cmp16(c, x, CURSOR_RIGHT);
     k->blocks[CU_RIGHT]++;
-    if (c->a >= CURSOR_RIGHT) {
+    if (x >= CURSOR_RIGHT) {
       PORT_COVER(cursor_past_right);
       k->blocks[CU_TAKEN]++;
-      c->a = CURSOR_AT_LEFT;
+      x = CURSOR_AT_LEFT;
       k->blocks[CU_TO_LEFT]++;
     } else {
       k->blocks[CU_BRA]++;
     }
   }
-  wram_w16(w, (uint16_t)(c->x + ACTOR_X), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_X), x);
 
-  c->a = wram_r16(w, W_CURSOR_WANT_Y);
-  cmp16(c, c->a, CURSOR_TOP);
+  // Read after the store, as the ROM does.
+  uint16_t y = wram_r16(w, W_CURSOR_WANT_Y);
+  cmp16(c, y, CURSOR_TOP);
   k->blocks[CU_PUT_X]++;
-  bool past_top = c->a == CURSOR_TOP;
+  bool past_top = y == CURSOR_TOP;
   if (past_top) {
     k->blocks[CU_TAKEN]++;
   } else {
     k->blocks[CU_BCC]++;
-    if (c->a < CURSOR_TOP) {
+    if (y < CURSOR_TOP) {
       past_top = true;
       k->blocks[CU_TAKEN]++;
     }
   }
-  const uint16_t bottom = rom_word(rom, CURSOR_BOTTOMS + c->y);
+  const uint16_t bottom = rom_word(rom, CURSOR_BOTTOMS + which);
   if (past_top) {
     PORT_COVER(cursor_past_top);
     set_c(c, true);
-    c->a = sbc16(c, bottom, CURSOR_ROW);
+    y = sbc16(c, bottom, CURSOR_ROW);
     k->blocks[CU_TO_BOTTOM]++;
   } else {
-    cmp16(c, c->a, bottom);
+    cmp16(c, y, bottom);
     k->blocks[CU_BOTTOM]++;
-    if (c->a >= bottom) {
+    if (y >= bottom) {
       PORT_COVER(cursor_past_bottom);
       k->blocks[CU_TAKEN]++;
-      c->a = CURSOR_AT_TOP;
+      y = CURSOR_AT_TOP;
       k->blocks[CU_TO_TOP]++;
     } else {
       k->blocks[CU_BRA]++;
     }
   }
-  wram_w16(w, (uint16_t)(c->x + ACTOR_Y), c->a);
+  wram_w16(w, (uint16_t)(record + ACTOR_Y), y);
   k->blocks[CU_PUT_Y]++;
 }
 
 // The pad, from the sleep's return. False where the ROM goes on, with the
 // program counter set.
 static bool read_pad(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
-  c->x = wram_r16(w, W_CURSOR_RECORD);
-  c->y = rom_word(rom, screen(w, c->d) + 2);
-  c->a = wram_r16(w, (uint16_t)(W_CURSOR_PADS + c->y));
-  set_nz16(c, c->a);
-  c->p = (uint8_t)(c->p & ~PORT_P_Z);  // `BIT #`: Z and nothing else
-  if ((c->a & CURSOR_PAD_START) == 0) c->p |= PORT_P_Z;
+  const uint16_t record = wram_r16(w, W_CURSOR_RECORD);
+  const uint16_t pad = rom_word(rom, screen(w, c->d) + 2);
+  const uint16_t held = wram_r16(w, (uint16_t)(W_CURSOR_PADS + pad));
   k->blocks[CU_HEAD]++;
-  if (c->a & CURSOR_PAD_START) {
+  if (held & CURSOR_PAD_START) {
     PORT_COVER(cursor_start);
-    const uint16_t start = (uint16_t)(wram_r16(w, W_CURSOR_START) + 1);
-    wram_w16(w, W_CURSOR_START, start);
-    set_nz16(c, start);
+    wram_w16(w, W_CURSOR_START,
+             (uint16_t)(wram_r16(w, W_CURSOR_START) + 1));
     k->blocks[CU_START]++;
     return true;
   }
   k->blocks[CU_TAKEN]++;
 
-  c->a &= CURSOR_PAD_BUTTONS;
-  set_nz16(c, c->a);
   k->blocks[CU_BUTTONS]++;
-  if (c->a != 0) {
-    c->a = wram_r16(w, W_CURSOR_BUTTON);
-    set_nz16(c, c->a);
+  if (held & CURSOR_PAD_BUTTONS) {
     k->blocks[CU_HELD]++;
-    if (c->a == 0) {
+    if (wram_r16(w, W_CURSOR_BUTTON) == 0) {
+      // Newly down: the pick, which loads what it uses.
       PORT_COVER(cursor_button);
-      c->pc = CURSOR_BUTTON_PC;
+      set_nz16(c, 0);
+      stop(c, &k->reads, CURSOR_BUTTON_PC, 0);
       return false;
     }
     PORT_COVER(cursor_button_held);
@@ -140,37 +140,36 @@ static bool read_pad(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
   k->blocks[CU_TAKEN]++;
 
   wram_w16(w, W_CURSOR_BUTTON, 0);
-  c->a = wram_r16(w, (uint16_t)(W_CURSOR_DIRS + c->y));
+  const uint16_t dir = wram_r16(w, (uint16_t)(W_CURSOR_DIRS + pad));
   const uint16_t last = wram_r16(w, W_CURSOR_DIR);
-  cmp16(c, c->a, last);
+  cmp16(c, dir, last);
   k->blocks[CU_DIR]++;
-  if (c->a == last) {
+  if (dir == last) {
     PORT_COVER(cursor_same);
     k->blocks[CU_TAKEN]++;
     return true;
   }
 
-  wram_w16(w, W_CURSOR_DIR, c->a);
-  c->y = asl16(c, c->a);
+  // A step that way, from where the cursor is.
+  wram_w16(w, W_CURSOR_DIR, dir);
+  const uint16_t step = (uint16_t)(dir << 1);
   set_c(c, false);
   wram_w16(w, W_CURSOR_WANT_X,
-           adc16(c, rom_word(rom, CURSOR_STEPS + c->y),
-                 wram_r16(w, (uint16_t)(c->x + ACTOR_X))));
+           adc16(c, rom_word(rom, CURSOR_STEPS + step),
+                 wram_r16(w, (uint16_t)(record + ACTOR_X))));
   set_c(c, false);
   wram_w16(w, W_CURSOR_WANT_Y,
-           adc16(c, rom_word(rom, CURSOR_STEPS + 2 + c->y),
-                 wram_r16(w, (uint16_t)(c->x + ACTOR_Y))));
+           adc16(c, rom_word(rom, CURSOR_STEPS + 2 + step),
+                 wram_r16(w, (uint16_t)(record + ACTOR_Y))));
   k->blocks[CU_MOVE]++;
   put(w, rom, c, k);
-  c->a = wram_r16(w, W_CURSOR_DIR);
-  set_nz16(c, c->a);
   k->blocks[CU_MOVED]++;
-  if (c->a != 0) {
+  if (wram_r16(w, W_CURSOR_DIR) != 0) {
     PORT_COVER(cursor_moved);
     c->a = CURSOR_MOVE_SOUND;
     set_nz16(c, c->a);
     k->blocks[CU_SOUND]++;
-    c->pc = CURSOR_MOVED_PC;
+    stop(c, &k->reads, CURSOR_MOVED_PC, CURSOR_READS_A);
     return false;
   }
   PORT_COVER(cursor_let_go);
@@ -179,30 +178,31 @@ static bool read_pad(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
 }
 
 // What every turn ends with: one off the clock, and round again unless it
-// has run out or the entry is over.
+// has run out or the entry is over. Where it is over, the screen's check
+// loads what it uses.
 static void count_turn(Wram* w, PortCpu* c, CursorWork* k) {
-  c->a = (uint16_t)(wram_r16(w, W_CURSOR_TIME) - 1);
-  set_nz16(c, c->a);
-  wram_w16(w, W_CURSOR_TIME, c->a);
+  const uint16_t time = (uint16_t)(wram_r16(w, W_CURSOR_TIME) - 1);
+  wram_w16(w, W_CURSOR_TIME, time);
   k->blocks[CU_TIME]++;
-  if (c->a & 0x8000u) {
+  if (time & 0x8000u) {
     PORT_COVER(cursor_time_up);
+    set_nz16(c, time);
     k->blocks[CU_TAKEN]++;
-    c->pc = CURSOR_DONE_PC;
+    stop(c, &k->reads, CURSOR_DONE_PC, 0);
     return;
   }
-  c->a = wram_r16(w, W_CURSOR_START);
-  set_nz16(c, c->a);
+  const uint16_t start = wram_r16(w, W_CURSOR_START);
   k->blocks[CU_FLAG]++;
-  if (c->a != 0) {
+  if (start != 0) {
+    set_nz16(c, start);
     k->blocks[CU_TAKEN]++;
-    c->pc = CURSOR_DONE_PC;
+    stop(c, &k->reads, CURSOR_DONE_PC, 0);
     return;
   }
-  c->a = 4;
+  c->a = CURSOR_TURN_TICKS;
   set_nz16(c, c->a);
   k->blocks[CU_AGAIN]++;
-  c->pc = CURSOR_SLEEP_PC;
+  stop(c, &k->reads, CURSOR_SLEEP_PC, CURSOR_READS_A);
 }
 
 void cursor_frame(Wram* w, const Rom* rom, PortCpu* c, CursorWork* k) {
@@ -219,6 +219,7 @@ void cursor_after(Wram* w, PortCpu* c, bool picked, PickWork* k) {
   wram_w16(w, W_CURSOR_TIME, CURSOR_TURNS);
   k->blocks[PK_CLOCK]++;
   count_turn(w, c, &k->turn);
+  k->reads = k->turn.reads;
 }
 
 // ---------------------------------------------------------------------------
@@ -268,51 +269,56 @@ bool cursor_pick_supported(const Wram* w, const Rom* rom, uint8_t db,
          wram_r16(w, W_CURSOR_ENTRY_AT) <= p.last;
 }
 
+// `$82:B485`: the pick's sound, which the entry's print follows.
+static void pick_sound(PortCpu* c, PickWork* k) {
+  c->a = CURSOR_PICK_SOUND;
+  set_nz16(c, c->a);
+  k->blocks[PK_SOUND]++;
+  stop(c, &k->reads, CURSOR_PICK_SOUND_PC, CURSOR_READS_A);
+}
+
 // `$82:B443`: one taken back. The last place filled is the one taken, or with
 // it empty the one before; it is made `$3C` and printed, by the pick's own
 // sound and print called as a subroutine, and `cursor_back_clear` clears it
 // when that comes back.
 static void take_back(Wram* w, PortCpu* c, const Pick* p, PickWork* k) {
   set_c(c, true);  // `CMP #$3A`, equal
-  c->x = wram_r16(w, W_CURSOR_ENTRY_AT);
-  set_nz16(c, c->x);
+  uint16_t at = wram_r16(w, W_CURSOR_ENTRY_AT);
   k->blocks[PK_BACK_EMPTY]++;
-  if (c->x == 0) {
+  if (at == 0) {
     PORT_COVER(cursor_pick_back_none);
+    set_nz16(c, 0);
     k->blocks[PK_TAKEN]++;
     k->blocks[PK_WIDE]++;
-    c->pc = CURSOR_PICK_WIDE_RTS_PC;
+    stop(c, &k->reads, CURSOR_PICK_WIDE_RTS_PC, 0);
     return;
   }
-  cmp16(c, c->x, p->last);
+  cmp16(c, at, p->last);
   k->blocks[PK_BACK_FULL]++;
-  if (c->x < p->last) {
+  if (at < p->last) {
     k->blocks[PK_TAKEN]++;
   } else {
-    const uint8_t last = wram_r8(w, (uint16_t)(W_CURSOR_ENTRY + c->x));
-    c->a = (uint16_t)((c->a & 0xff00u) | last);
     k->blocks[PK_BACK_LAST]++;
-    if (last == 0) {
+    if (wram_r8(w, (uint16_t)(W_CURSOR_ENTRY + at)) == 0) {
       k->blocks[PK_TAKEN]++;
     } else {
       // The last place itself is filled: it is the one taken.
       PORT_COVER(cursor_pick_back_last);
-      c->x++;
+      at++;
       k->blocks[PK_BACK_INX]++;
     }
   }
   PORT_COVER(cursor_pick_back);
-  c->x--;
-  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + c->x), CURSOR_CHAR_SPACE);
-  wram_w16(w, W_CURSOR_ENTRY_AT, c->x);
+  at--;
+  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + at), CURSOR_CHAR_SPACE);
+  wram_w16(w, W_CURSOR_ENTRY_AT, at);
   k->blocks[PK_BACK_STORE]++;
   push16(w, c, CURSOR_BACK_RETURN);
-  c->a = CURSOR_PICK_SOUND;
-  set_nz16(c, c->a);
-  k->blocks[PK_SOUND]++;
-  c->pc = CURSOR_PICK_SOUND_PC;
+  pick_sound(c, k);
 }
 
+// Every way out of the pick is to code that loads what it uses, but for the
+// sound, which reads A.
 bool cursor_pick(Wram* w, const Rom* rom, PortCpu* c, PickWork* k) {
   Pick p;
   pick_at(w, rom, c->d, &p);
@@ -321,20 +327,18 @@ bool cursor_pick(Wram* w, const Rom* rom, PortCpu* c, PickWork* k) {
   wram_w16(w, W_CURSOR_BUTTON, CURSOR_PAD_BUTTONS);
   wram_w16(w, W_CURSOR_COLUMN, p.column);
   set_c(c, false);
-  c->y = adc16(c, rom_word(rom, CURSOR_GRID_ROWS + p.row), p.column);
+  adc16(c, rom_word(rom, CURSOR_GRID_ROWS + p.row), p.column);  // its `V`
   uint8_t ch = grid_char(w, rom, c->db, &p);
-  c->a = (uint16_t)((c->y & 0xff00u) | ch);
-  set_c(c, ch >= CURSOR_CHAR_END);
-  set_nz8(c, (uint8_t)(ch - CURSOR_CHAR_END));
   k->blocks[PK_HEAD]++;
   if (ch == CURSOR_CHAR_END) {
     PORT_COVER(cursor_pick_end);
+    set_c(c, true);  // `CMP #$3B`, equal
     k->blocks[PK_TAKEN]++;
     const uint16_t start = (uint16_t)(wram_r16(w, W_CURSOR_START) - 1);
     wram_w16(w, W_CURSOR_START, start);
     set_nz16(c, start);
     k->blocks[PK_END]++;
-    c->pc = CURSOR_PICK_RTS_PC;
+    stop(c, &k->reads, CURSOR_PICK_RTS_PC, 0);
     return true;
   }
 
@@ -353,23 +357,20 @@ bool cursor_pick(Wram* w, const Rom* rom, PortCpu* c, PickWork* k) {
     k->blocks[PK_BACK_TEST]++;
   }
 
-  c->x = wram_r16(w, W_CURSOR_ENTRY_AT);
-  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + c->x), ch);
-  cmp16(c, c->x, p.last);
+  // Put at the next place, or over the last.
+  const uint16_t at = wram_r16(w, W_CURSOR_ENTRY_AT);
+  wram_w8(w, (uint16_t)(W_CURSOR_ENTRY + at), ch);
+  cmp16(c, at, p.last);
   k->blocks[PK_STORE]++;
-  if (c->x >= p.last) {
+  if (at >= p.last) {
     PORT_COVER(cursor_pick_last);
     k->blocks[PK_TAKEN]++;
   } else {
     PORT_COVER(cursor_pick_letter);
-    c->x++;
-    wram_w16(w, W_CURSOR_ENTRY_AT, c->x);
+    wram_w16(w, W_CURSOR_ENTRY_AT, (uint16_t)(at + 1));
     k->blocks[PK_ADVANCE]++;
   }
-  c->a = CURSOR_PICK_SOUND;
-  set_nz16(c, c->a);
-  k->blocks[PK_SOUND]++;
-  c->pc = CURSOR_PICK_SOUND_PC;
+  pick_sound(c, k);
   return false;
 }
 

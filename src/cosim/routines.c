@@ -11161,6 +11161,13 @@ static const CosimRun RD_COST[RD_BLOCK_COUNT] = {
     [RD_CHANNELS_ASK] = {60, 10, 0},
 };
 
+// Which of A, X and Y a `RADAR_READS_*` set names.
+static uint8_t radar_regs(uint8_t reads) {
+  return (uint8_t)((reads & RADAR_READS_A ? COSIM_REG_A : 0) |
+                   (reads & RADAR_READS_X ? COSIM_REG_X : 0) |
+                   (reads & RADAR_READS_Y ? COSIM_REG_Y : 0));
+}
+
 static bool accepts_radar_frame(const Wram* w, const CosimRegs* in) {
   return body_ok(in) && in->d >= 0x0100 && bank_sees_low_wram(in->db) &&
          radar_frame_supported(w, in->d);
@@ -11179,10 +11186,11 @@ static void shim_radar_frame(Wram* w, const Rom* rom, const CosimRegs* in,
                              CosimRegs* out) {
   (void)rom;
   PortCpu c;
-  RadarWork k = {0};
+  RadarWork k = {.reads = RADAR_READS_AXY};
   cpu_from(in, &c);
   radar_frame(w, &c, &k);
   cpu_to(&c, out);
+  out->regs = radar_regs(k.reads);
   cosim_cost(radar_cycles(&k, in));
 }
 
@@ -11201,10 +11209,11 @@ static const uint32_t RADAR_EXITS[] = {RADAR_YIELD_PC, RADAR_DOWN_PC,
   static void shim_radar_##name(Wram* w, const Rom* rom, const CosimRegs* in, \
                                 CosimRegs* out) {                            \
     PortCpu c;                                                               \
-    RadarWork k = {0};                                                       \
+    RadarWork k = {.reads = RADAR_READS_AXY};                                \
     cpu_from(in, &c);                                                        \
     radar_##name(w, rom, &c, &k);                                            \
     cpu_to(&c, out);                                                         \
+    out->regs = radar_regs(k.reads);                                         \
     cosim_cost(radar_cycles(&k, in));                                        \
   }
 RADAR_STRETCHES(X)
@@ -14852,6 +14861,13 @@ static const CosimRun CU_COST[CU_BLOCK_COUNT] = {
     [CU_TAKEN] = {6, 0, 0},
 };
 
+// Which of A, X and Y a `CURSOR_READS_*` set names.
+static uint8_t cursor_regs(uint8_t reads) {
+  return (uint8_t)((reads & CURSOR_READS_A ? COSIM_REG_A : 0) |
+                   (reads & CURSOR_READS_X ? COSIM_REG_X : 0) |
+                   (reads & CURSOR_READS_Y ? COSIM_REG_Y : 0));
+}
+
 static bool supported_cursor_frame(Wram* scratch, const Rom* rom,
                                    const CosimRegs* in) {
   return body_ok(in) && in->db == CURSOR_BANK &&
@@ -14861,10 +14877,11 @@ static bool supported_cursor_frame(Wram* scratch, const Rom* rom,
 static void shim_cursor_frame(Wram* w, const Rom* rom, const CosimRegs* in,
                               CosimRegs* out) {
   PortCpu c;
-  CursorWork k = {0};
+  CursorWork k = {.reads = CURSOR_READS_AXY};
   cpu_from(in, &c);
   cursor_frame(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = cursor_regs(k.reads);
   const bool fast = fetch_fast(in);
   const bool unaligned = (in->d & 0x00ffu) != 0;
   int cycles = 0;
@@ -14918,20 +14935,22 @@ static bool supported_cursor_pick(Wram* scratch, const Rom* rom,
 static void shim_cursor_pick(Wram* w, const Rom* rom, const CosimRegs* in,
                              CosimRegs* out) {
   PortCpu c;
-  PickWork k = {0};
+  PickWork k = {.reads = CURSOR_READS_AXY};
   cpu_from(in, &c);
   cursor_pick(w, rom, &c, &k);
   cpu_to(&c, out);
+  out->regs = cursor_regs(k.reads);
   pick_cost(in, &k);
 }
 
 static void cursor_after_shim(Wram* w, const CosimRegs* in, CosimRegs* out,
                               bool picked) {
   PortCpu c;
-  PickWork k = {0};
+  PickWork k = {.reads = CURSOR_READS_AXY};
   cpu_from(in, &c);
   cursor_after(w, &c, picked, &k);
   cpu_to(&c, out);
+  out->regs = cursor_regs(k.reads);
   pick_cost(in, &k);
 }
 
