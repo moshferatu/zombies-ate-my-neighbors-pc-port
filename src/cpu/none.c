@@ -55,17 +55,6 @@ void cpu_reset(Cpu* cpu, bool hard) {
   cpu->resetWanted = true;
 }
 
-// The order is the saved state's, and LakeSnes's.
-void cpu_handleState(Cpu* cpu, StateHandler* sh) {
-  sh_handleBools(sh, &cpu->c, &cpu->z, &cpu->v, &cpu->n, &cpu->i, &cpu->d,
-                 &cpu->xf, &cpu->mf, &cpu->e, &cpu->waiting, &cpu->stopped,
-                 &cpu->irqWanted, &cpu->nmiWanted, &cpu->intWanted,
-                 &cpu->resetWanted, NULL);
-  sh_handleBytes(sh, &cpu->k, &cpu->db, NULL);
-  sh_handleWords(sh, &cpu->a, &cpu->x, &cpu->y, &cpu->sp, &cpu->pc, &cpu->dp,
-                 NULL);
-}
-
 void cpu_nmi(Cpu* cpu) { cpu->nmiWanted = true; }
 
 static uint8_t bus_read(Cpu* cpu, uint32_t adr) {

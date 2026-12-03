@@ -71,20 +71,6 @@ void dma_reset(Dma* dma) {
   dma->hdmaRunRequested = false;
 }
 
-void dma_handleState(Dma* dma, StateHandler* sh) {
-  sh_handleBools(sh, &dma->hdmaInitRequested, &dma->hdmaRunRequested, NULL);
-  sh_handleBytes(sh, &dma->dmaState, NULL);
-  for (int i = 0; i < 8; i++) {
-    DmaChannel* ch = &dma->channel[i];
-    sh_handleBools(sh, &ch->dmaActive, &ch->hdmaActive, &ch->fixed,
-                   &ch->decrement, &ch->indirect, &ch->fromB, &ch->unusedBit,
-                   &ch->doTransfer, &ch->terminated, NULL);
-    sh_handleBytes(sh, &ch->bAdr, &ch->aBank, &ch->indBank, &ch->repCount,
-                   &ch->unusedByte, &ch->mode, NULL);
-    sh_handleWords(sh, &ch->aAdr, &ch->size, &ch->tableAdr, NULL);
-  }
-}
-
 // `$43x0`-`$43xF`.
 uint8_t dma_read(Dma* dma, uint16_t adr) {
   const DmaChannel* ch = &dma->channel[(adr >> 4) & 7];

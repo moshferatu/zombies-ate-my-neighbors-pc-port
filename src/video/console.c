@@ -60,7 +60,7 @@ static bool console_frame_interlace(void* user) {
 // The chip's share of a saved state (`state.h`).
 static void console_state(void* user, StateHandler* sh) {
   VideoChip* chip = chip_of(user);
-  video_state_handle(&chip->registers, chip->obj_pixel, chip->obj_priority, sh, NULL);
+  video_state_handle(&chip->registers, chip->obj_pixel, chip->obj_priority, sh);
 }
 
 void video_console_attach(VideoConsole* console, Snes* snes) {

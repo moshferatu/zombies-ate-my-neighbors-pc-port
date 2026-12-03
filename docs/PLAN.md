@@ -37,16 +37,18 @@ sample on every movie. See `docs/sound.md`.
 | Piece | In place of | What it is |
 |---|---|---|
 | `src/cpu/none.c` | `cpu.c` | The registers, the reset and the wait for an interrupt. It runs no instruction: if the game reaches one no port runs, it says where and stops |
-| `src/machine/console.c` | `snes.c`, `snes_other.c` | The clock, the bus, WRAM, the console's registers, the NMI, the pads read each frame, saved states. No IRQ timers, manual pad reads or `$2180`: if the game uses one, it says which and stops |
+| `src/machine/console.c` | `snes.c`, `snes_other.c` | The clock, the bus, WRAM, the console's registers, the NMI, the pads read each frame. No IRQ timers, manual pad reads or `$2180`: if the game uses one, it says which and stops |
 | `src/machine/dma.c` | `dma.c` | DMA, and HDMA a line at a time |
 | `src/machine/cart.c` | `cart.c` | The ROM loaded and mapped: LoROM, NTSC |
-| `src/machine/pads.c` | `input.c` | The buttons held, and the pads' share of a saved state |
+| `src/machine/pads.c` | `input.c` | The buttons held |
 | `src/machine/state.c` | `statehandler.c` | A saved state written and read a field at a time |
+| `src/machine/save.c` | `snes_saveState`, `snes_loadState` | A saved state in the port's layout, which both games use |
 | nothing | `apu.c`, `spc.c`, `dsp.c` | The port's sound is attached before the console is reset |
 
 Each keeps LakeSnes's functions and structures, since the harness, the
-picture and the sound share them with the test programs, and its layout of
-a saved state, so a quick save loads in either build. Since 2026-12-03
+picture and the sound share them with the test programs. A saved state is
+the port's layout (`save.c`), and since `zamn_with_ppu` saves with it too,
+on LakeSnes's console, a quick save loads in either build. Since 2026-12-03
 the headers are the port's too: `src/machine/{snes,cpu,dma,cart,input,
 statehandler}.h`, which LakeSnes is built against, and `zamn` is compiled
 with nothing of LakeSnes in its include path. `zamn_with_ppu` and the test
@@ -805,10 +807,25 @@ What the list above asks beyond that, a console cut to what this game uses,
 was done on 2026-12-03: the IRQ timers, the manual pad reads and `$2180`
 are gone from `src/machine`, and reaching one stops the game with a message,
 as an unported instruction does. PAL's timing was never in it. Their fields
-stay in the structure, which LakeSnes shares, and in a saved state at the
-values they would have, until a saved state has a layout of the port's own.
+stay in the structure, which LakeSnes shares, and are not in a saved state.
 Checked by quick saves at three frames on three movies: the same bytes but
 the two timer words, which the reset sets and the cut console ignores.
+
+**Saved states in the port's layout, 2026-12-03.** `src/machine/save.c`
+writes WRAM, the clock, the NMI, the pads, the console's other registers,
+the 65816's registers, DMA, the cartridge's RAM if any, then `src/video`'s
+share and the sound's through their hooks. What the game never uses is not
+in it. Both games link it, so `zamn_with_ppu` saves the same layout from
+LakeSnes's console; where the PPU is beside the chip it is the chip that is
+saved, and the PPU is given what was loaded. The quick save's magic is
+`ZQS2`: an older file is refused, as one of another ROM is. LakeSnes's own
+`snes_saveState` is left to `zamn_headless` and `zamn_bot_host`. Checked
+by booting fresh and loading a save, at three frames of the attract demo
+and just after four movies end, against the run that made it: the same 240
+pictures after, and the same bytes saved a frame after. From `zamn.exe`
+into `zamn.exe` and `zamn_with_ppu` under all three renderers, and from
+`zamn_with_ppu` into both. Broken on purpose, a field left out of the load
+and the PPU not given the chip's memories were each caught.
 
 ### Step 4. The sound
 
@@ -845,7 +862,7 @@ answer a command. See the risks.
 ### Step 5. What is left
 
 - **Saved states** in a layout of the port's own: WRAM, the registers, the
-  clock, `src/video`'s share, the sound.
+  clock, `src/video`'s share, the sound. Done 2026-12-03 (step 3 above).
 - **The launcher's icon and heading**, drawn when the game is built, by
   `src/video` and not the PPU.
 - **The link.** As with the PPU: the console is split into libraries, and
@@ -891,7 +908,8 @@ Each new check gets things broken on purpose, to show it catches them.
    run the original. Recommended: port it. The second removes LakeSnes and
    keeps an emulator.
 4. **Old quick saves** stop loading when the layout changes. Recommended:
-   let them, and have the test build convert one if it is wanted.
+   let them, and have the test build convert one if it is wanted. Decided
+   2026-12-03: they stop loading, and nothing converts them.
 
 ## Order
 

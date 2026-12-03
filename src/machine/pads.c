@@ -4,8 +4,8 @@
 // both pads after each frame for `$4218`-`$421F` (`read_pads` in
 // `console.c`), and the game reads nothing by hand, so `$4016`-`$4017` are
 // left out. A pad is the buttons held, `currentState`, bit 0 B, as the
-// frontend sets them; the latch and what is left in the register are kept
-// for a saved state's sake.
+// frontend sets them. The latch and what is left in the register are
+// LakeSnes's, and nothing here reads them.
 #include <stdlib.h>
 
 #include "input.h"
@@ -23,10 +23,4 @@ void input_free(Input* input) { free(input); }
 void input_reset(Input* input) {
   input->latchLine = false;
   input->latchedState = 0;
-}
-
-void input_handleState(Input* input, StateHandler* sh) {
-  sh_handleBytes(sh, &input->type, NULL);
-  sh_handleBools(sh, &input->latchLine, NULL);
-  sh_handleWords(sh, &input->currentState, &input->latchedState, NULL);
 }

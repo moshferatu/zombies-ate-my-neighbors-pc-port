@@ -33,6 +33,11 @@ endif()
 # port's sound, and a 65816 that runs no instruction (`src/cpu/none.c`). It
 # is object files and not an archive, so that a linker that reads archives
 # once, in order, finds all of it.
+#
+# `zamn_machine_save` is a saved state in the port's layout
+# (`src/machine/save.c`). Both games link it, `zamn_with_ppu` on LakeSnes's
+# console, which has the same structures, so a quick save from either loads
+# in the other.
 # ---------------------------------------------------------------------------
 file(GLOB SNES_CORE_SRC third_party/lakesnes/snes/*.c)
 set(SNES_PPU_SRC
@@ -58,6 +63,10 @@ add_library(zamn_machine OBJECT
   src/machine/state.c)
 target_include_directories(zamn_machine PUBLIC src)
 target_link_libraries(zamn_machine PUBLIC zamn_console_headers)
+
+add_library(zamn_machine_save STATIC src/machine/save.c)
+target_include_directories(zamn_machine_save PUBLIC src)
+target_link_libraries(zamn_machine_save PUBLIC zamn_console_headers)
 
 if(MSVC)
   # The vendored core is third-party C; silence its warnings, keep ours honest.
@@ -559,8 +568,8 @@ if(ZAMN_BUILD_SDL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_sdl.c")
   add_executable(zamn_with_ppu WIN32 src/main_sdl.c src/cpu/emulated.c)
   target_link_libraries(zamn_with_ppu PRIVATE zamn_video_with_ppu)
   foreach(game zamn zamn_with_ppu)
-    target_link_libraries(${game} PRIVATE zamn_cosim_lib zamn_sound_console SDL2::SDL2
-                          SDL2::SDL2main)
+    target_link_libraries(${game} PRIVATE zamn_cosim_lib zamn_sound_console zamn_machine_save
+                          SDL2::SDL2 SDL2::SDL2main)
     if(WIN32)
       # The desktop compositor's frame statistics, for the cadence report.
       target_link_libraries(${game} PRIVATE dwmapi)

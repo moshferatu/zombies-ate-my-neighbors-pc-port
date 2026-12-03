@@ -1,10 +1,11 @@
 // A saved state, written and read a field at a time, for `zamn`.
 //
-// It is what `statehandler.h` declares, so the console and the
-// port's own pieces (`video/state.c`, `sound/console.c`) save through it in
-// either build, and a quick save from one loads in the other. The layout is
-// the plain one: each field little-endian at its own size, a bool as one
-// byte, a float or a double as its bits. A list of fields ends with NULL.
+// It is what `statehandler.h` declares, and what `save.c` and the port's own
+// pieces (`video/state.c`, `sound/console.c`) write a state with. LakeSnes's
+// is the same, so a state written in either build loads in the other. The
+// layout is the plain one: each field little-endian at its own size, a bool
+// as one byte, a float or a double as its bits. A list of fields ends with
+// NULL.
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>

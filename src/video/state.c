@@ -2,11 +2,8 @@
 
 #include "video/state.h"
 
-#include <string.h>
-
 void video_state_handle(VideoRegisters* r, uint8_t* obj_pixel, uint8_t* obj_priority,
-                        StateHandler* sh, VideoStateParts* parts) {
-  const int from = sh->offset;
+                        StateHandler* sh) {
   sh_handleBools(sh,
     &r->vram_step_on_high, &r->cgram_second, &r->oam_high, &r->oam_high_written, &r->oam_second,
     &r->obj_from_address, &r->time_over, &r->range_over, &r->obj_interlace, &r->m7_large_field,
@@ -26,9 +23,6 @@ void video_state_handle(VideoRegisters* r, uint8_t* obj_pixel, uint8_t* obj_prio
     &r->h_count, &r->v_count, NULL);
   sh_handleWordsS(sh,
     &r->m7[0], &r->m7[1], &r->m7[2], &r->m7[3], &r->m7[4], &r->m7[5], &r->m7[6], &r->m7[7], NULL);
-  int32_t mode7_x = 0, mode7_y = 0;
-  if (parts != NULL) parts->mode7_working = sh->offset - from;
-  sh_handleIntsS(sh, &mode7_x, &mode7_y, NULL);
   for (int i = 0; i < 4; i++) {
     VideoBg* bg = &r->bg[i];
     sh_handleBools(sh, &bg->map_wide, &bg->map_high, &bg->big_tiles, &bg->mosaic, NULL);
@@ -45,21 +39,6 @@ void video_state_handle(VideoRegisters* r, uint8_t* obj_pixel, uint8_t* obj_prio
   sh_handleWordArray(sh, r->cgram, 0x100);
   sh_handleWordArray(sh, r->oam, 0x100);
   sh_handleByteArray(sh, r->high_oam, 0x20);
-  if (parts != NULL) parts->sprite_rows = sh->offset - from;
   sh_handleByteArray(sh, obj_pixel, 256);
   sh_handleByteArray(sh, obj_priority, 256);
-}
-
-const char* video_states_differ(const uint8_t* here, const uint8_t* theirs, int size,
-                                const VideoStateParts* parts) {
-  const int after_working = parts->mode7_working + 8, rows = parts->sprite_rows;
-  if (size != rows + 512) return "the state's size";
-  if (memcmp(here, theirs, (size_t)parts->mode7_working) ||
-      memcmp(here + after_working, theirs + after_working, (size_t)(rows - after_working)))
-    return "the state as saved";
-  if (memcmp(here + rows, theirs + rows, 256)) return "the sprites' row as saved";
-  for (int c = 0; c < 256; c++)
-    if (here[rows + c] != 0 && here[rows + 256 + c] != theirs[rows + 256 + c])
-      return "the sprites' priorities as saved";
-  return NULL;
 }

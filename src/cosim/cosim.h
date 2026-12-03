@@ -1087,9 +1087,10 @@ void cosim_frame(Cosim* c);
 bool cosim_watch(Cosim* c, uint32_t pc, CosimWatchFn fn, void* ctx);
 
 // True between frames when the harness holds nothing of its own -- no call on
-// its stack, no budget part burned -- so that `snes_saveState` has the lot.
-// And, for the other direction, forgetting whatever it holds: after
-// `snes_loadState` that belonged to a machine that is gone.
+// its stack, no budget part burned -- so that a saved state
+// (`machine_state_save`) has the lot. And, for the other direction,
+// forgetting whatever it holds: after a state is loaded, what it held
+// belonged to a machine that is gone.
 bool cosim_idle(const Cosim* c);
 void cosim_forget_calls(Cosim* c);
 

@@ -37,8 +37,10 @@
 // IRQ (the reset sets the timers and nothing turns them on), the pads read
 // by hand at `$4016`-`$4017`, the WRAM port at `$2180`-`$2183`, and PAL's
 // timing. Should the game reach one, it says which and stops, as the CPU
-// does at an instruction no port runs. Their fields stay in a saved state,
-// at the values they would have here, since the layout is LakeSnes's.
+// does at an instruction no port runs. Their fields are in `snes.h`, which
+// LakeSnes shares, and not in a saved state.
+//
+// **A saved state** is `save.c`'s, which both games use.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,32 +137,6 @@ void snes_reset(Snes* snes, bool hard) {
   snes->openBus = 0;
 }
 
-// The order is the saved state's, and LakeSnes's.
-void snes_handleState(Snes* snes, StateHandler* sh) {
-  sh_handleBools(sh, &snes->palTiming, &snes->hIrqEnabled, &snes->vIrqEnabled,
-                 &snes->nmiEnabled, &snes->inNmi, &snes->irqCondition,
-                 &snes->inIrq, &snes->inVblank, &snes->autoJoyRead,
-                 &snes->ppuLatch, &snes->fastMem, NULL);
-  sh_handleBytes(sh, &snes->multiplyA, &snes->openBus, NULL);
-  sh_handleWords(sh, &snes->hPos, &snes->vPos, &snes->hTimer, &snes->vTimer,
-                 &snes->portAutoRead[0], &snes->portAutoRead[1],
-                 &snes->portAutoRead[2], &snes->portAutoRead[3],
-                 &snes->autoJoyTimer, &snes->multiplyResult, &snes->divideA,
-                 &snes->divideResult, NULL);
-  sh_handleInts(sh, &snes->ramAdr, &snes->frames, NULL);
-  sh_handleLongLongs(sh, &snes->cycles, &snes->syncCycle, NULL);
-  sh_handleDoubles(sh, &snes->apuCatchupCycles, NULL);
-  sh_handleByteArray(sh, snes->ram, sizeof(snes->ram));
-  cpu_handleState(snes->cpu, sh);
-  dma_handleState(snes->dma, sh);
-  snes->video.handleState(snes->video.user, sh);
-  if (!snes->sound.handleState) no_sound();
-  snes->sound.handleState(snes->sound.user, sh);
-  input_handleState(snes->input1, sh);
-  input_handleState(snes->input2, sh);
-  cart_handleState(snes->cart, sh);
-}
-
 // -- the clock -------------------------------------------------------------
 
 static void catch_up_sound(Snes* snes) {
@@ -181,15 +157,11 @@ static uint16_t pad_bits(const Input* pad) {
 
 // After the frame's blank begins: both pads read into `$4218`-`$421F`, which
 // shows as busy in `$4212` for a while. A pad has one data line, so the
-// third and fourth words are nought. What a pad holds after it is what its
-// shift register would: the latch let go and ones shifted in behind the
-// buttons, which goes into a saved state.
+// third and fourth words are nought.
 static void read_pads(Snes* snes) {
   snes->portAutoRead[0] = pad_bits(snes->input1);
   snes->portAutoRead[1] = pad_bits(snes->input2);
   snes->portAutoRead[2] = snes->portAutoRead[3] = 0;
-  snes->input1->latchLine = snes->input2->latchLine = false;
-  snes->input1->latchedState = snes->input2->latchedState = 0xffff;
 }
 
 // The start of a line.
@@ -521,36 +493,7 @@ void snes_setSamples(Snes* snes, int16_t* sampleData, int samplesPerFrame) {
   snes->sound.getSamples(snes->sound.user, sampleData, samplesPerFrame);
 }
 
-// -- saved states ------------------------------------------------------------
-
-// LakeSnes's layout, so that a quick save loads in either build: "LSSF", the
-// version, the length, the cartridge's kind and sizes, then the machine.
-enum { STATE_ID = 0x4653534c, STATE_VERSION = 2 };
-
-int snes_saveState(Snes* snes, uint8_t* data) {
-  StateHandler* sh = sh_init(true, NULL, 0);
-  uint32_t id = STATE_ID, version = STATE_VERSION, length = 0;
-  sh_handleInts(sh, &id, &version, &length, NULL);
-  cart_handleTypeState(snes->cart, sh);
-  snes_handleState(snes, sh);
-  sh_placeInt(sh, 8, (uint32_t)sh->offset);
-  if (data) memcpy(data, sh->data, (size_t)sh->offset);
-  const int size = sh->offset;
-  sh_free(sh);
-  return size;
-}
-
-bool snes_loadState(Snes* snes, uint8_t* data, int size) {
-  StateHandler* sh = sh_init(false, data, size);
-  uint32_t id = 0, version = 0, length = 0;
-  sh_handleInts(sh, &id, &version, &length, NULL);
-  const bool same_cart = cart_handleTypeState(snes->cart, sh);
-  const bool ok = id == STATE_ID && version == STATE_VERSION &&
-                  length == (uint32_t)size && same_cart;
-  if (ok) snes_handleState(snes, sh);
-  sh_free(sh);
-  return ok;
-}
+// -- the battery -----------------------------------------------------------
 
 int snes_saveBattery(Snes* snes, uint8_t* data) {
   int size = 0;

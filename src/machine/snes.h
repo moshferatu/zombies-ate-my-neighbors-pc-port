@@ -9,6 +9,11 @@
 // the test programs still run, is built against them, so a console is the
 // same structure in either. Its PPU and APU are only named here: `apu` and
 // `ppu` are NULL in `zamn`, and only LakeSnes's own files see inside them.
+//
+// A saved state of the game is `machine/save.h`'s, in both builds. The
+// `*_handleState` functions declared here and beside it, and
+// `snes_saveState` and `snes_loadState`, are LakeSnes's, in its layout, for
+// the tools that run on it alone; `zamn` has none of them.
 
 #ifndef SNES_H
 #define SNES_H
@@ -46,7 +51,7 @@ typedef SnesWriteHook SnesReadHook;
 // to the chip once a frame and each line of the picture as the beam is
 // halfway along it, and asked two things about the frame that decide how
 // long a line and a frame are. `handleState` saves or loads the chip's share
-// of a state, in the layout `ppu_handleState` has. Each is passed `user`.
+// of a state. Each is passed `user`.
 //
 // A console made by `snes_init` starts with its own PPU behind this, and one
 // made by `snes_initWithoutPpu` with nobody. `snes_setVideo` puts somebody

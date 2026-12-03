@@ -545,31 +545,21 @@ static bool beside_frame_interlace(void* user) {
   return ((const VideoBeside*)user)->ppu->frameInterlace;
 }
 
-// The chip's share of a saved state (`state.h`). The PPU's is what is saved,
-// and under `VIDEO_CHECK` what would have been saved from the chip is
-// compared with it. A load is into both, each from the same bytes, and the
-// check then compares the two as it does after anything else.
+// The chip's share of a saved state (`state.h`). It is the chip that is
+// saved, as it is with no PPU, and a load is into the chip, which then gives
+// the PPU its registers, its memories and its rows of sprites. Under
+// `VIDEO_CHECK` the chip and the PPU have been compared all along, so what is
+// saved is what the PPU would have had.
 static void beside_state(void* user, StateHandler* sh) {
   VideoBeside* beside = (VideoBeside*)user;
   VideoChip* chip = &beside->console.chip;
-  const int from = sh->offset;
-  ppu_handleState(beside->ppu, sh);
-  const int size = sh->offset - from;
-  if (!sh->saving) {
-    StateHandler again = *sh;
-    again.offset = from;
-    video_state_handle(&chip->registers, chip->obj_pixel, chip->obj_priority, &again, NULL);
-    check_registers(beside, "state's load", 0, 0, false, true);
-  } else if (beside->renderer == VIDEO_CHECK) {
-    StateHandler* here = sh_init(true, NULL, 0);
-    VideoStateParts parts;
-    video_state_handle(&chip->registers, chip->obj_pixel, chip->obj_priority, here, &parts);
-    const char* which = here->offset != size
-                            ? "the state's size"
-                            : video_states_differ(here->data, sh->data + from, size, &parts);
-    if (which != NULL) note_difference(beside, "state's save", 0, 0, which);
-    sh_free(here);
-  }
+  video_state_handle(&chip->registers, chip->obj_pixel, chip->obj_priority, sh);
+  if (sh->saving) return;
+  Ppu* ppu = beside->ppu;
+  registers_to_ppu(&chip->registers, ppu);
+  memory_to_ppu(&chip->memory, ppu);
+  memcpy(ppu->objPixelBuffer, chip->obj_pixel, 256);
+  memcpy(ppu->objPriorityBuffer, chip->obj_priority, 256);
 }
 
 void video_beside_attach(VideoBeside* beside, Snes* snes) {

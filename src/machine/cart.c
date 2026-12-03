@@ -30,21 +30,6 @@ void cart_free(Cart* cart) {
 // The RAM keeps what it has: it would be battery-backed.
 void cart_reset(Cart* cart) { (void)cart; }
 
-// The kind and sizes, saved; or, loading, whether a state's match.
-bool cart_handleTypeState(Cart* cart, StateHandler* sh) {
-  uint8_t type = cart->type;
-  uint32_t rom_size = cart->romSize;
-  uint32_t ram_size = cart->ramSize;
-  sh_handleBytes(sh, &type, NULL);
-  sh_handleInts(sh, &rom_size, &ram_size, NULL);
-  return type == cart->type && rom_size == cart->romSize &&
-         ram_size == cart->ramSize;
-}
-
-void cart_handleState(Cart* cart, StateHandler* sh) {
-  if (cart->ram) sh_handleByteArray(sh, cart->ram, (int)cart->ramSize);
-}
-
 void cart_load(Cart* cart, int type, uint8_t* rom, int romSize, int ramSize) {
   free(cart->rom);
   free(cart->ram);

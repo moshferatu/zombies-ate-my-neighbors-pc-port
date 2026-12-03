@@ -1,9 +1,9 @@
 // Quick save and quick load: F5 and F9, one file, the latest save.
 //
-// The core can save and load a machine (`snes_saveState`), and
-// `zamn_headless --save` has used that since the routes were fitted. What the
-// frontend plays is more than the core, though, and a save has to carry the
-// rest or put it back:
+// The console is saved and loaded in the port's layout
+// (`src/machine/save.h`), the same in both builds. What the frontend plays is
+// more than the console, though, and a save has to carry the rest or put it
+// back:
 //
 //   * **The harness** (`CosimPriv`): a substituted routine whose cycle budget
 //     is part spent when the frame ends is resumed by the harness, not by the
@@ -30,7 +30,7 @@
 // after a load the file's table is put over the machine's, as after a boot.
 //
 // The file is QUICKSAVE_FILE in the working directory: a head (magic, the ROM's
-// CRC-32, the two sizes), the core's state, the parts above in order. It is
+// CRC-32, the two sizes), the console's state, the parts above in order. It is
 // read whole and checked before the machine is touched, and written to a
 // neighbour and moved over, so a bad file loads nothing and a failed save
 // leaves the last one.
@@ -47,9 +47,11 @@
 #include <windows.h>
 #endif
 
+#include "machine/save.h"
 #include "snes.h"
 
-#define QUICKSAVE_MAGIC 0x3153515au  // 'ZQS1'
+// 'ZQS2'. 'ZQS1' had the console in LakeSnes's layout, and is not loaded.
+#define QUICKSAVE_MAGIC 0x3253515au
 
 typedef struct {
   void* data;
@@ -93,10 +95,11 @@ static inline size_t quicksave_parts_size(const QuickPart* parts, int count) {
 static inline bool quicksave_write(const QuickSave* q, Snes* snes,
                                    const QuickPart* parts, int count) {
   QuickHead h = {QUICKSAVE_MAGIC, q->rom_crc, 0, (uint32_t)quicksave_parts_size(parts, count)};
-  h.core_size = (uint32_t)snes_saveState(snes, NULL);
+  h.core_size = (uint32_t)machine_state_save(snes, NULL);
+  if (h.core_size == 0) return false;
   uint8_t* core = (uint8_t*)malloc(h.core_size);
   if (!core) return false;
-  snes_saveState(snes, core);
+  machine_state_save(snes, core);
   char tmp[1040];
   snprintf(tmp, sizeof tmp, "%s.tmp", q->path);
   FILE* f = fopen(tmp, "wb");
@@ -125,15 +128,15 @@ static inline QuickLoad quicksave_read(const QuickSave* q, Snes* snes,
   QuickHead h;
   bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == QUICKSAVE_MAGIC &&
             h.rom_crc == q->rom_crc &&
-            h.core_size == (uint32_t)snes_saveState(snes, NULL) &&
+            h.core_size == (uint32_t)machine_state_save(snes, NULL) &&
             h.parts_size == (uint32_t)quicksave_parts_size(parts, count);
   uint8_t* data = ok ? (uint8_t*)malloc((size_t)h.core_size + h.parts_size) : NULL;
   ok = ok && data && fread(data, (size_t)h.core_size + h.parts_size, 1, f) == 1 &&
        fgetc(f) == EOF;
   fclose(f);
-  // The core checks its own head before it writes a field, and past that it
+  // The console checks its own head before it writes a field, and past that it
   // does not fail; the parts are plain memory.
-  ok = ok && snes_loadState(snes, data, (int)h.core_size);
+  ok = ok && machine_state_load(snes, data, (int)h.core_size);
   if (ok) {
     const uint8_t* at = data + h.core_size;
     for (int i = 0; i < count; i++) {
