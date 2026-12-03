@@ -176,42 +176,19 @@ void apu_next_byte(Wram* w, const Rom* rom, uint16_t in_a, ApuNextRegs* out) {
 // The uploads, traced
 // ---------------------------------------------------------------------------
 //
-// Written against the whole CPU (`port/cpu.h`), because the routines leave by
-// their own exits and hand on every register. What the instructions do to A
-// is followed exactly, high byte included, since `XBA` brings it back down.
+// Written against the whole CPU (`port/cpu.h`), because they push onto the
+// stack and leave the status byte as the ROM does. Their registers are dead
+// afterwards, though, so the bytes they move are named here rather than
+// carried through A:
+//
+//   * a set returns to `$80:CBE4`, which pulls A back, or to `$80:CBF1` or
+//     `$80:CC07`, which send a command (`LDX`, and `$80:CCC8` loads Y). Only
+//     A goes on: its low byte as that command's argument, and the whole of
+//     it out of the `RTL` after. So `apu_load_set` hands over A;
+//   * the boot's caller, at `$80:815F`, loads A and Y before it reads them and
+//     calls a routine that loads X. So `apu_boot` hands over nothing.
 
 static void sep(PortCpu* c, uint8_t bits) { set_p(c, (uint8_t)(c->p | bits)); }
-
-static void rep(PortCpu* c, uint8_t bits) {
-  c->p = (uint8_t)(c->p & ~bits);
-}
-
-// `LDA #imm`, `LDA dp` and the like with the accumulator 8 bits wide: the high
-// byte stays.
-static void lda8(PortCpu* c, uint8_t v) {
-  c->a = (uint16_t)((c->a & 0xff00u) | v);
-  set_nz8(c, v);
-}
-
-static void xba(PortCpu* c) {
-  c->a = (uint16_t)(c->a << 8 | c->a >> 8);
-  set_nz8(c, (uint8_t)c->a);
-}
-
-// `ADC #imm`, 8 bits wide, binary. The guards keep decimal mode away.
-static void adc8(PortCpu* c, uint8_t m) {
-  const uint8_t a = (uint8_t)c->a;
-  const unsigned r = a + m + (flag(c, PORT_P_C) ? 1u : 0u);
-  set_v(c, ((a ^ r) & (m ^ r) & 0x80u) != 0);
-  set_c(c, r > 0xffu);
-  lda8(c, (uint8_t)r);
-}
-
-// A wait's compare, once it has matched: equal sets carry and zero.
-static void matched(PortCpu* c) {
-  set_c(c, true);
-  set_nz8(c, 0);
-}
 
 // Where `[$18]` points: three bytes on direct page zero.
 static uint32_t apu_src(const Wram* w) {
@@ -232,248 +209,219 @@ static void rts(const Wram* w, PortCpu* c, HwTrace* t) {
   hw_stack(t, c->s);
 }
 
-// `$80:CCC8` from its first instruction to its `RTS`, not included.
-static void send_body(Wram* w, PortCpu* c, HwTrace* t) {
+// `$80:CCC8` from its first instruction to its `RTS`, not included: `cmd` to
+// the command port and `param` to the argument's, once the SPC has echoed the
+// count, and the count one on. Returns the new count, which the ROM leaves in
+// Y. The registers are 8 bits wide from here, carry is the wait's and N and Z
+// are the count's.
+static uint8_t send_body(Wram* w, PortCpu* c, HwTrace* t, uint8_t cmd,
+                         uint8_t param) {
   hw_run(t, AS_HEAD);
   sep(c, PORT_P_M | PORT_P_X);
   const uint8_t seq = wram_r8(w, W_APU_SEQ);
-  c->y = seq;
-  set_nz8(c, seq);
   hw_wait8(t, APU_PORT_SEQ, seq);
-  matched(c);
   hw_run(t, AS_STORE);
-  hw_w8(t, APU_PORT_CMD, (uint8_t)c->x);
+  hw_w8(t, APU_PORT_CMD, cmd);
   hw_run(t, AS_STORE);
-  hw_w8(t, APU_PORT_PARAM, (uint8_t)c->a);
+  hw_w8(t, APU_PORT_PARAM, param);
   hw_run(t, AS_INY);
-  c->y = (uint8_t)(seq + 1);
-  set_nz8(c, (uint8_t)c->y);
-  hw_w8(t, APU_PORT_SEQ, (uint8_t)c->y);
+  const uint8_t next = (uint8_t)(seq + 1);
+  hw_w8(t, APU_PORT_SEQ, next);
   hw_run(t, AS_TAIL);
-  wram_w8(w, W_APU_SEQ, (uint8_t)c->y);
+  wram_w8(w, W_APU_SEQ, next);
+  set_c(c, true);
+  set_nz8(c, next);
+  return next;
 }
 
 void apu_send_traced(Wram* w, PortCpu* c, HwTrace* t) {
-  send_body(w, c, t);
+  // `SEP #$30` clears X's high byte before the command is taken from it.
+  sep(c, PORT_P_M | PORT_P_X);
+  c->y = send_body(w, c, t, (uint8_t)c->x, (uint8_t)c->a);
   c->pc = APU_SEND_EXIT;
 }
 
-// `$80:CCBF` from its first instruction to its `RTS`, not included. The same
-// as `apu_next_byte`, with the byte's price depending on where it is.
-static void next_body(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t) {
+// `JSR $CCBF`: the next byte of the set, the same as `apu_next_byte`, with the
+// byte's price depending on where it is.
+static uint8_t next_byte(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t,
+                         uint16_t ret) {
+  jsr(w, c, t, ret);
   const uint32_t at = apu_src(w);
   hw_run(t, bus_fast(at) ? NB_READ_FAST : NB_READ_SLOW);
-  lda8(c, bus_r8(w, rom, at));
+  const uint8_t v = bus_r8(w, rom, at);
   const uint8_t lo = (uint8_t)(wram_r8(w, W_APU_SRC) + 1u);
   wram_w8(w, W_APU_SRC, lo);
-  set_nz8(c, lo);
   if (lo != 0) {
     hw_run(t, NB_STEP);
-    return;
+  } else {
+    hw_run(t, NB_CARRY);
+    wram_w8(w, W_APU_SRC + 1, (uint8_t)(wram_r8(w, W_APU_SRC + 1) + 1u));
   }
-  hw_run(t, NB_CARRY);
-  const uint8_t hi = (uint8_t)(wram_r8(w, W_APU_SRC + 1) + 1u);
-  wram_w8(w, W_APU_SRC + 1, hi);
-  set_nz8(c, hi);
+  rts(w, c, t);
+  return v;
 }
 
-static void call_next(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t,
-                      uint16_t ret) {
+// `JSR $CCC8`.
+static void send(Wram* w, PortCpu* c, HwTrace* t, uint16_t ret, uint8_t cmd,
+                 uint8_t param) {
   jsr(w, c, t, ret);
-  next_body(w, rom, c, t);
+  (void)send_body(w, c, t, cmd, param);
   rts(w, c, t);
 }
 
-static void call_send(Wram* w, PortCpu* c, HwTrace* t, uint16_t ret) {
-  jsr(w, c, t, ret);
-  send_body(w, c, t);
-  rts(w, c, t);
+// `LDA $1C : BNE +2 : DEC $1D : + DEC $1C : LDA $1C : ORA $1D`: the block's
+// count taken down one. Whether any is left.
+static bool count_down(Wram* w, HwTrace* t) {
+  if (wram_r8(w, W_APU_BLOCK_LEFT) != 0) {
+    PORT_COVER(apu_set_count);
+    hw_run(t, LS_COUNT);
+  } else {
+    PORT_COVER(apu_set_borrow);
+    hw_run(t, LS_BORROW);
+    wram_w8(w, W_APU_BLOCK_LEFT + 1,
+            (uint8_t)(wram_r8(w, W_APU_BLOCK_LEFT + 1) - 1u));
+  }
+  hw_run(t, LS_DEC);
+  wram_w8(w, W_APU_BLOCK_LEFT, (uint8_t)(wram_r8(w, W_APU_BLOCK_LEFT) - 1u));
+  const bool more =
+      (wram_r8(w, W_APU_BLOCK_LEFT) | wram_r8(w, W_APU_BLOCK_LEFT + 1)) != 0;
+  if (more) hw_run(t, LS_MORE);
+  return more;
 }
 
 void apu_load_set_traced(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t) {
-  // The nine instructions before `SEP #$30`, and the only wide ones.
+  // The set's entry in the table, four bytes a set: where it is, and its bank
+  // in the byte after. Both `ASL`s shift a byte, so carry comes out clear.
   hw_run(t, LS_HEAD);
-  rep(c, PORT_P_M | PORT_P_X);
-  c->a &= 0x00ffu;
-  c->a = asl16(c, c->a);
-  c->a = asl16(c, c->a);
-  c->x = c->a;
-  c->a = rom_word(rom, APU_SET_TABLE + 2u + c->x);
-  wram_w16(w, W_APU_SRC_BANK, c->a);
-  c->a = rom_word(rom, APU_SET_TABLE + c->x);
-  set_nz16(c, c->a);
-  wram_w16(w, W_APU_SRC, c->a);
+  const uint16_t entry = (uint16_t)((c->a & 0x00ffu) * 4u);
+  wram_w16(w, W_APU_SRC_BANK, rom_word(rom, APU_SET_TABLE + 2u + entry));
+  const uint16_t from = rom_word(rom, APU_SET_TABLE + entry);
+  wram_w16(w, W_APU_SRC, from);
   sep(c, PORT_P_M | PORT_P_X);
+  set_c(c, false);
 
   for (;;) {
     // `$80:CC92`: the block's count, low byte then high.
-    call_next(w, rom, c, t, 0xcc94);
+    const uint8_t lo = next_byte(w, rom, c, t, 0xcc94);
     hw_run(t, LS_LO);
-    wram_w8(w, W_APU_BLOCK_LEFT, (uint8_t)c->a);
-    call_next(w, rom, c, t, 0xcc99);
+    wram_w8(w, W_APU_BLOCK_LEFT, lo);
+    const uint8_t hi = next_byte(w, rom, c, t, 0xcc99);
     hw_run(t, LS_HI);
-    wram_w8(w, W_APU_BLOCK_LEFT + 1, (uint8_t)c->a);
-    lda8(c, (uint8_t)(c->a | wram_r8(w, W_APU_BLOCK_LEFT)));
+    wram_w8(w, W_APU_BLOCK_LEFT + 1, hi);
+    const uint8_t any = (uint8_t)(hi | wram_r8(w, W_APU_BLOCK_LEFT));
     // The `$0000` that ends the set, and the only way this routine leaves.
-    if ((uint8_t)c->a == 0) {
+    // A still has the high byte of where the set was: every load since was
+    // 8 bits wide.
+    if (any == 0) {
       PORT_COVER(apu_set_end);
       hw_run(t, LS_END);
+      c->a = (uint16_t)(from & 0xff00u);
+      set_nz8(c, 0);
       c->pc = APU_LOAD_SET_EXIT;
       return;
     }
+    // Command $0A, with the two halves of the count `ORA`ed together.
     PORT_COVER(apu_set_block);
     hw_run(t, LS_BLOCK);
-    c->x = APU_CMD_BLOCK;
-    set_nz8(c, APU_CMD_BLOCK);
-    call_send(w, c, t, 0xcca5);
-
-    for (;;) {
-      // `$80:CCA6`: one byte, under command $06.
-      call_next(w, rom, c, t, 0xcca8);
+    send(w, c, t, 0xcca5, APU_CMD_BLOCK, any);
+    // `$80:CCA6`: each byte under command $06.
+    do {
+      const uint8_t v = next_byte(w, rom, c, t, 0xcca8);
       hw_run(t, LS_BYTE);
-      c->x = APU_CMD_BYTE;
-      set_nz8(c, APU_CMD_BYTE);
-      call_send(w, c, t, 0xccad);
-
-      // `LDA $1C : BNE +2 : DEC $1D : + DEC $1C`, the 16-bit borrow.
-      uint8_t left = wram_r8(w, W_APU_BLOCK_LEFT);
-      lda8(c, left);
-      if (left != 0) {
-        PORT_COVER(apu_set_count);
-        hw_run(t, LS_COUNT);
-      } else {
-        PORT_COVER(apu_set_borrow);
-        hw_run(t, LS_BORROW);
-        const uint8_t hi = (uint8_t)(wram_r8(w, W_APU_BLOCK_LEFT + 1) - 1u);
-        wram_w8(w, W_APU_BLOCK_LEFT + 1, hi);
-        set_nz8(c, hi);
-      }
-      hw_run(t, LS_DEC);
-      left = (uint8_t)(left - 1u);
-      wram_w8(w, W_APU_BLOCK_LEFT, left);
-      lda8(c, (uint8_t)(left | wram_r8(w, W_APU_BLOCK_LEFT + 1)));
-      if ((uint8_t)c->a != 0) {
-        hw_run(t, LS_MORE);
-        continue;
-      }
-      hw_run(t, LS_NEXT);
-      break;
-    }
+      send(w, c, t, 0xccad, APU_CMD_BYTE, v);
+    } while (count_down(w, t));
+    hw_run(t, LS_NEXT);
   }
 }
 
-// `MVN dst,src`: A + 1 bytes from `src:X` to `dst:Y`, and the data bank left
-// on the destination. Both copies in this file go to WRAM from cartridge.
-static void mvn(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t, uint8_t dst,
-                uint8_t src) {
-  const uint32_t n = (uint32_t)c->a + 1u;
+// `MVN $7F,bank`: `n` bytes from `bank:from` to `$7F:to`.
+static void mvn(Wram* w, const Rom* rom, HwTrace* t, uint8_t bank,
+                uint16_t from, uint16_t to, uint32_t n) {
   if (n > 0xffffu) hw_run_n(t, AB_MVN, 0xffffu);
   hw_run_n(t, AB_MVN, (uint16_t)(n > 0xffffu ? n - 0xffffu : n));
   for (uint32_t i = 0; i < n; i++) {
-    const uint8_t v = bus_r8(w, rom, (uint32_t)src << 16 | c->x);
-    wram_w8(w, (uint32_t)(dst - 0x7eu) << 16 | c->y, v);
-    c->x = (uint16_t)(c->x + 1u);
-    c->y = (uint16_t)(c->y + 1u);
+    const uint8_t v = bus_r8(w, rom, (uint32_t)bank << 16 | (uint16_t)(from + i));
+    wram_w8(w, 0x10000u | (uint16_t)(to + i), v);
   }
-  c->a = 0xffffu;
-  c->db = dst;
+}
+
+// A byte of the driver's image, which `$18` points at.
+static uint8_t image_byte(const Wram* w, const Rom* rom, uint32_t src,
+                          uint16_t at) {
+  return bus_r8(w, rom, (src + at) & 0xffffffu);
+}
+
+static uint16_t image_word(const Wram* w, const Rom* rom, uint32_t src,
+                           uint16_t at) {
+  return bus_r16(w, rom, (src + at) & 0xffffffu);
 }
 
 // `$80:CB61`, from its first instruction to its `RTS`, which it executes: the
-// caller's `JSR` has pushed the return address already.
+// caller's `JSR` has pushed the return address already. The SPC700's boot ROM
+// takes each block as its size and destination, with a kick byte on `$2140`,
+// and then its bytes one at a time, each under a counter it echoes back. The
+// status byte is pushed on the way in and pulled on the way out.
 static void ipl_upload(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t) {
   hw_run(t, IP_HEAD);
   push8(w, c, c->p);
   hw_stack(t, c->s);
-  rep(c, PORT_P_M | PORT_P_X);
-  c->y = 0;
-  c->a = 0xbbaau;
-  set_nz16(c, c->a);
-  // The SPC700's boot ROM says it is ready with `$BBAA` on the first two ports.
+  // The boot ROM says it is ready with `$BBAA` on the first two ports.
   hw_wait16(t, 0x2140, 0xbbaau);
-  set_c(c, true);
-  set_nz16(c, 0);
   hw_run(t, IP_START);
-  sep(c, PORT_P_M);
-  lda8(c, 0xcc);
 
   const uint32_t src = apu_src(w);
+  uint16_t at = 0;
+  uint8_t kick = 0xcc;
   for (;;) {
-    // `$80:CB9D`: the kick value kept, then a block's size and destination.
+    // `$80:CB9D`: the kick kept on the stack, then a block's size and
+    // destination. `$2141` is 1 for a block to write and 0 for the jump that
+    // ends it all.
     hw_run(t, IP_HDR);
-    push8(w, c, (uint8_t)c->a);
+    push8(w, c, kick);
     hw_stack(t, c->s);
-    rep(c, PORT_P_M);
-    const uint16_t size = bus_r16(w, rom, (src + c->y) & 0xffffffu);
-    c->y = (uint16_t)(c->y + 2u);
-    c->x = size;
-    const uint16_t dest = bus_r16(w, rom, (src + c->y) & 0xffffffu);
-    c->a = dest;
-    c->y = (uint16_t)(c->y + 2u);
-    set_nz16(c, c->y);
+    const uint16_t size = image_word(w, rom, src, at);
+    const uint16_t dest = image_word(w, rom, src, (uint16_t)(at + 2u));
+    at = (uint16_t)(at + 4u);
     hw_w16(t, 0x2142, dest);
-
-    // `$2141` is 1 for a block to write and 0 for the jump that ends it all,
-    // and `ADC #$7F` turns the same bit into V for the `BVS` below.
     hw_run(t, IP_FLAG);
-    sep(c, PORT_P_M);
-    cmp16(c, c->x, 1);
-    const bool more = flag(c, PORT_P_C);
-    lda8(c, 0);
-    set_c(c, false);
-    lda8(c, more ? 1 : 0);
-    hw_w8(t, 0x2141, (uint8_t)c->a);
+    const bool block = size != 0;
+    hw_w8(t, 0x2141, block ? 1 : 0);
     hw_run(t, IP_KICK);
-    adc8(c, 0x7f);
-    lda8(c, pull8(w, c));
+    kick = pull8(w, c);
     hw_stack(t, c->s);
-    hw_w8(t, 0x2140, (uint8_t)c->a);
-    hw_wait8(t, 0x2140, (uint8_t)c->a);
-    matched(c);
-    if (!flag(c, PORT_P_V)) break;
+    hw_w8(t, 0x2140, kick);
+    hw_wait8(t, 0x2140, kick);
+    if (!block) break;
 
-    // `$80:CB77`: the first byte goes with a counter of zero.
+    // `$80:CB77`: the first byte goes with a counter of zero, and each after
+    // it with the next, once the SPC has echoed the last.
     PORT_COVER(ipl_block);
     hw_run(t, IP_FIRST);
-    lda8(c, bus_r8(w, rom, (src + c->y) & 0xffffffu));
-    c->y = (uint16_t)(c->y + 1u);
-    xba(c);
-    lda8(c, 0);
-    rep(c, PORT_P_M);
-    hw_w16(t, 0x2140, c->a);
-    for (;;) {
-      // `SEP #$20 : DEX : BNE`. X is 16 bits wide here.
-      sep(c, PORT_P_M);
-      c->x = (uint16_t)(c->x - 1u);
-      set_nz16(c, c->x);
-      if (c->x == 0) break;
-      // `$80:CB7F`: the next byte under the counter, once the SPC has echoed
-      // the last one.
+    uint8_t n = 0;
+    hw_w16(t, 0x2140, (uint16_t)(image_byte(w, rom, src, at) << 8 | n));
+    at = (uint16_t)(at + 1u);
+    for (uint16_t left = (uint16_t)(size - 1u); left != 0; left--) {
       hw_run(t, IP_NEXT);
-      xba(c);
-      lda8(c, bus_r8(w, rom, (src + c->y) & 0xffffffu));
-      c->y = (uint16_t)(c->y + 1u);
-      xba(c);
-      hw_wait8(t, 0x2140, (uint8_t)c->a);
-      matched(c);
+      const uint8_t v = image_byte(w, rom, src, at);
+      at = (uint16_t)(at + 1u);
+      hw_wait8(t, 0x2140, n);
       hw_run(t, IP_SEND);
-      lda8(c, (uint8_t)(c->a + 1u));
-      rep(c, PORT_P_M);
-      hw_w16(t, 0x2140, c->a);
+      n++;
+      hw_w16(t, 0x2140, (uint16_t)(v << 8 | n));
     }
     // `$80:CB94`: the last byte's echo, then the next kick is the counter
-    // plus four, and never zero. No site on the loop: it runs only when a
-    // block's last counter is `$FC`, and the driver's two blocks end on `$B6`
-    // and `$C2`, so no input reaches it.
+    // plus four (the wait leaves carry set for the `ADC #$03`), and never
+    // zero. No site on the second go: it runs only when a block's last
+    // counter is `$FC`, and the driver's two blocks end on `$B6` and `$C2`,
+    // so no input reaches it.
     hw_run(t, IP_ENDB);
-    hw_wait8(t, 0x2140, (uint8_t)c->a);
-    matched(c);
+    hw_wait8(t, 0x2140, n);
     hw_run(t, IP_ADC);
-    adc8(c, 3);
-    while (flag(c, PORT_P_Z)) {
+    kick = (uint8_t)(n + 4u);
+    if (kick == 0) {
       hw_run(t, IP_BEQ_T);
       hw_run(t, IP_ADC);
-      adc8(c, 3);
+      kick = 4;
     }
     hw_run(t, IP_BEQ_N);
   }
@@ -484,50 +432,46 @@ static void ipl_upload(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t) {
   hw_stack(t, c->s);
 }
 
+// A byte of the set table, or zero where the host has no ROM.
+static uint8_t table_byte(const Rom* rom, uint32_t at) {
+  uint32_t avail = 0;
+  const uint8_t* p = rom_ptr(rom, at, &avail);
+  return p && avail ? *p : 0;
+}
+
 void apu_boot_traced(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t) {
+  // `REP #$30 : PHB`, and the driver copied to `$7F:0000` in two pieces.
   hw_run(t, AB_HEAD);
-  rep(c, PORT_P_M | PORT_P_X);
   push8(w, c, c->db);
   hw_stack(t, c->s);
-  c->a = 0x7fffu;
-  c->x = 0x8000u;
-  c->y = 0;
-  set_nz16(c, 0);
-  mvn(w, rom, c, t, 0x7f, 0x91);
+  mvn(w, rom, t, 0x91, 0x8000, 0x0000, 0x8000);
   hw_run(t, AB_MID);
-  c->a = 0x1a85u;
-  c->x = 0xba3du;
-  set_nz16(c, c->x);
-  mvn(w, rom, c, t, 0x7f, 0x95);
+  mvn(w, rom, t, 0x95, 0xba3d, 0x8000, 0x1a86);
 
-  // `PLB`, then the cursor pointed at the copy, from the first entry of the
-  // set table, and `JSR $CB61`.
+  // `PLB`, the count back to zero, `$18` pointed at the copy from the first
+  // entry of the set table, and `JSR $CB61`. The status byte the upload
+  // pushes is the accumulator 8 bits wide and the index 16, with N and Z
+  // from the entry's bank byte.
   hw_run(t, AB_POINT);
   c->db = pull8(w, c);
-  set_nz8(c, c->db);
-  sep(c, PORT_P_M);
-  rep(c, PORT_P_X);
-  lda8(c, 0);
   wram_w8(w, W_APU_SEQ, 0);
-  for (uint32_t i = 0; i < 3; i++) {
-    uint32_t avail = 0;
-    const uint8_t* p = rom_ptr(rom, APU_SET_TABLE + i, &avail);
-    lda8(c, p && avail ? *p : 0);
-    wram_w8(w, W_APU_SRC + i, (uint8_t)c->a);
-  }
+  for (uint32_t i = 0; i < 3; i++)
+    wram_w8(w, W_APU_SRC + i, table_byte(rom, APU_SET_TABLE + i));
+  set_p(c, (uint8_t)((c->p | PORT_P_M) & ~PORT_P_X));
+  set_nz8(c, table_byte(rom, APU_SET_TABLE + 2u));
   push16(w, c, 0xcb4f);
   hw_stack(t, c->s);
   ipl_upload(w, rom, c, t);
 
   // `LDA #$00` into all four ports, and `REP #$30 : RTL`.
   hw_run(t, AB_ZERO);
-  lda8(c, 0);
   for (uint16_t port = 0x2140; port < 0x2144; port++) {
     if (port != 0x2140) hw_run(t, AS_STORE);
     hw_w8(t, port, 0);
   }
   hw_run(t, AB_REP);
-  rep(c, PORT_P_M | PORT_P_X);
+  c->p = (uint8_t)(c->p & ~(PORT_P_M | PORT_P_X));
+  set_nz8(c, 0);
   c->pc = APU_BOOT_EXIT;
 }
 

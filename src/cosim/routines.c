@@ -24168,7 +24168,10 @@ static bool supported_apu_load_set(Wram* scratch, const Rom* rom,
 static HwStep g_apu_steps[APU_TRACE_MAX];
 static HwTrace g_apu_trace = {0, APU_TRACE_MAX, false, g_apu_steps};
 
-#define APU_SHIM(name, call)                                                \
+// Each hands over the registers read after it: the send all three, a set
+// A alone, as the argument of the command sent after it, and the boot
+// none. See `port/apu.c`, "The uploads, traced".
+#define APU_SHIM(name, call, claims)                                       \
   static void shim_##name(Wram* w, const Rom* rom, const CosimRegs* in,    \
                           CosimRegs* out) {                                \
     (void)rom;                                                             \
@@ -24178,12 +24181,14 @@ static HwTrace g_apu_trace = {0, APU_TRACE_MAX, false, g_apu_steps};
     g_apu_trace.full = false;                                              \
     call;                                                                  \
     cpu_to(&c, out);                                                       \
+    out->regs = (claims);                                                  \
     cosim_hw(&g_apu_trace, APU_COST, fetch_fast(in));                      \
   }
 
-APU_SHIM(apu_send, apu_send_traced(w, &c, &g_apu_trace))
-APU_SHIM(apu_load_set, apu_load_set_traced(w, rom, &c, &g_apu_trace))
-APU_SHIM(apu_boot, apu_boot_traced(w, rom, &c, &g_apu_trace))
+APU_SHIM(apu_send, apu_send_traced(w, &c, &g_apu_trace), COSIM_REG_ALL)
+APU_SHIM(apu_load_set, apu_load_set_traced(w, rom, &c, &g_apu_trace),
+         COSIM_REG_A)
+APU_SHIM(apu_boot, apu_boot_traced(w, rom, &c, &g_apu_trace), 0)
 
 static const uint32_t APU_SEND_EXITS[] = {APU_SEND_EXIT};
 static const uint32_t APU_LOAD_SET_EXITS[] = {APU_LOAD_SET_EXIT};

@@ -336,7 +336,8 @@ enum {
 // ROM: the wait and the three stores go in the trace rather than to the hook.
 void apu_send_traced(Wram* w, PortCpu* c, HwTrace* t);
 
-// `$80:CC7C`, the set in A.
+// `$80:CC7C`, the set in A. Returns with A and the status byte as the ROM
+// leaves them: A is the next command's argument.
 void apu_load_set_traced(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t);
 
 // `$80:CB1A apu_boot`, and `$80:CB61 apu_ipl_upload`, its only caller's
@@ -345,6 +346,7 @@ void apu_load_set_traced(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t);
 // block by block: size and destination, then each byte against the counter the
 // SPC echoes back. A size of zero ends it with a jump to the destination, and
 // the routine clears the four ports on the way out.
+// Returns with the status byte as the ROM leaves it; the registers are dead.
 void apu_boot_traced(Wram* w, const Rom* rom, PortCpu* c, HwTrace* t);
 
 // --- $80:CBD9, $80:CBFD and $80:CC6F  between the uploads ---------------------
