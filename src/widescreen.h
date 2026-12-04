@@ -599,7 +599,7 @@ typedef struct {
   int lent_count;
   int back_slot[WS_LENT_MAX];  // ...of those, the ones that have to be put back
   int back_count;
-  uint8_t slot_drawn[SPRITE_SLOTS];  // slots this frame's own sprites read from
+  uint8_t slot_drawn[SPRITE_SLOTS];  // slots this frame's sprites read from, the margins' too
   // Whose the sprites put into the margins are: for each OAM entry filled
   // here, the record it was composed from and that record's origin on the
   // screen, as `SpriteOamOwners` has them for the game's own -- see
@@ -733,12 +733,30 @@ static inline void ws_return_slots(Snes* snes, Widescreen* ws) {
 //
 // Either way the game's own tables are not touched: it is not told that a slot
 // has changed, because by the time it could look, it has not.
+//
+// **A frame already in the cache is drawn from its slot, and that slot is then
+// taken too.** The game's OAM is not the only thing reading the cache in this
+// picture: a margin piece whose frame is resident reads it as well, and the
+// game's OAM may not. Counting only the game's own let a later piece borrow
+// that slot and write its frame over the earlier piece's graphics. Reported in
+// play-testing: the pool float neighbour, in the right margin, wearing a piece
+// of the barbecue neighbour from the top-left margin above his head. A
+// resident frame whose slot has already been lent away in this picture gets a
+// slot of its own instead, like a frame that is not resident.
 static inline int ws_lend_slot(Snes* snes, Widescreen* ws, uint16_t frame) {
-  const uint16_t entry = ws_r16(ws_sprite_mem(ws), W_FRAME_SLOT + (uint32_t)frame * 2);
-  if (!(entry & 0x8000)) return sprite_slot_tile(entry / 2);
-
   for (int i = 0; i < ws->lent_count; i++)
     if (ws->lent_frame[i] == frame) return sprite_slot_tile(ws->lent_slot[i]);
+
+  const uint16_t entry = ws_r16(ws_sprite_mem(ws), W_FRAME_SLOT + (uint32_t)frame * 2);
+  if (!(entry & 0x8000) && entry / 2 < SPRITE_SLOTS) {
+    const int home = entry / 2;
+    bool lent_away = false;
+    for (int i = 0; i < ws->lent_count; i++) lent_away |= ws->lent_slot[i] == home;
+    if (!lent_away) {
+      ws->slot_drawn[home] = 1;
+      return sprite_slot_tile(home);
+    }
+  }
   if (ws->lent_count == WS_LENT_MAX) return -1;
 
   for (int pass = 0; pass < 2; pass++) {
